@@ -55,7 +55,10 @@ output. Alternatively, copy the prompt, or open the paper's folder in any AI too
 
 ## Security
 
-The server listens on `127.0.0.1` only and asks for a token by default. It is a single-user tool without accounts or HTTPS,
+The server listens on `127.0.0.1` only, and you do not need to log in. On a shared Linux machine it checks which system account a
+connection belongs to: yours, including connections forwarded through SSH or VS Code, is let in directly, and any other account
+must enter the token stored in the library's `token` file. Accounts are not distinguished on Windows and macOS, so use
+`serve --token` if you share the computer. It is a single-user tool without accounts or HTTPS,
 so do not expose it to the internet. For a remote server, use `ssh -L 18765:127.0.0.1:18765 host`.
 
 ## Tests

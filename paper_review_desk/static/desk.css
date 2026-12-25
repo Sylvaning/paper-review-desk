@@ -283,3 +283,8 @@ html[data-scheme="dark"] .inline-fig img { background: #fff; }
 @media (max-width: 1500px) { #desk-home { max-width: 170px; } }
 @media (max-width: 720px) { #desk-home b { display: none; } #desk-revise footer { flex-wrap: wrap; } }
 @media (prefers-reduced-motion: reduce) { #desk-job i { animation: none; } }
+.desk-menu > .opening { display: block; margin: 0; padding: 3px 9px 6px; cursor: default; }
+.desk-menu > .opening:hover { background: none; }
+.opening legend { padding: 0 0 4px; color: var(--ink-3); font-size: 12px; }
+.opening label { display: flex; align-items: center; gap: 9px; padding: 4px 0; cursor: pointer; }
+.opening input { flex: none; margin: 0 1px; accent-color: var(--accent); }

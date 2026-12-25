@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from xml.etree.ElementTree import ParseError
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from . import __version__, brief, checks, engine, markdown, revise, wordedit, wordread
+from . import __version__, brief, checks, engine, markdown, peer, revise, wordedit, wordread
 from .library import IDENTIFIER, MEDIA, Library, NotFound, Paper, is_markdown, trouble
 from .ooxml import MAX_FILE, MAX_IMAGE, DocxError
 from .wordstyle import formats, outline
@@ -143,9 +143,10 @@ class Workspace:
 
 
 class Site:
-    def __init__(self, library: Library, token: str | None, hosts: set[str] = frozenset()):
+    def __init__(self, library: Library, token: str | None, hosts: set[str] = frozenset(), trust: bool = False):
         self.library = library
         self.token = token
+        self.trust = trust  # 本人账户的连接不需要口令
         self.hosts = {'127.0.0.1', 'localhost', *hosts}
         self.cookie = 'prd-' + hashlib.sha256(str(library.home).encode()).hexdigest()[:8]
         self.spaces: dict[tuple, Workspace] = {}
@@ -190,6 +191,7 @@ class Desk(http.server.BaseHTTPRequestHandler):
     timeout = 120
     workspace = None
     target = None
+    mine = None  # 每个连接判断一次
 
     def log_message(self, *args):
         pass
@@ -267,7 +269,16 @@ class Desk(http.server.BaseHTTPRequestHandler):
         if self.command == 'POST' and origin is None:
             raise Problem(403, '缺少来源信息')
         parts = urlsplit(self.path)
-        if parts.path.startswith('/static/') or not self.site.token:
+        # 不用口令时没有 Cookie 可依靠，由浏览器标明的来源挡住其他网页；从别处点链接进来不受影响
+        if (self.headers.get('Sec-Fetch-Site') in ('cross-site', 'same-site')
+                and (self.command == 'POST' or self.headers.get('Sec-Fetch-Mode') != 'navigate' or self.headers.get('Sec-Fetch-Dest') != 'document')):
+            raise Problem(403, '不接受跨站请求')
+        if parts.path.startswith('/static/'):
+            return True
+        if not self.site.token or self.known():
+            if parts.path == '/login':
+                self.redirect('/')
+                return False
             return True
         grant = [('Set-Cookie', f'{self.site.cookie}={self.site.session()}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000')]
         if parts.path == '/login':
@@ -286,6 +297,14 @@ class Desk(http.server.BaseHTTPRequestHandler):
             self.redirect('/login')
             return False
         raise Problem(401, '请先输入访问口令')
+
+    def known(self) -> bool:
+        """是否为本人直接连接；经代理转来的请求看不出是谁，仍要口令。"""
+        if not self.site.trust or any(self.headers.get(name) for name in ('Forwarded', 'X-Forwarded-For', 'X-Forwarded-Host', 'X-Real-IP', 'Via')):
+            return False
+        if self.mine is None:
+            self.mine = peer.owner(self.client_address[1], self.server.server_port)
+        return self.mine
 
     def body(self, limit: int) -> bytes:
         try:
@@ -348,6 +367,8 @@ class Desk(http.server.BaseHTTPRequestHandler):
         if path == '/api/workdir':
             return self.reply(dict(path=str(library.workdir or ''), home=str(library.papers),
                                    missing=bool(library.workdir and not library.workdir.is_dir())))
+        if path == '/api/entrance':
+            return self.reply(dict(value=library.setting('open')))
         if path == '/api/folders':
             return self.reply(folders((parse_qs(urlsplit(self.path).query).get('path') or [''])[0], Path.home()))
         parts = [unquote(part) for part in path.split('/')]
@@ -549,6 +570,8 @@ class Desk(http.server.BaseHTTPRequestHandler):
         if path == '/api/workdir':
             request = self.json_body()
             return self.reply(dict(path=str(library.set_workdir(request.get('path'), bool(request.get('create'))) or '')))
+        if path == '/api/entrance':
+            return self.reply(dict(value=library.set_entrance(self.json_body().get('value'))))
         parts = path.split('/')
         if len(parts) < 4 or parts[1] != 'p':
             raise NotFound(path)
@@ -669,9 +692,9 @@ def comment_text(item: dict) -> dict:
     return dict(quote=quote_text, text='\n'.join(lines), date=item.get('created_at') or '')
 
 
-def create(library: Library, port: int = 0, token: str | None = None, hosts: set[str] = frozenset()):
+def create(library: Library, port: int = 0, token: str | None = None, hosts: set[str] = frozenset(), trust: bool = False):
     engine.use_katex()
-    handler = type('BoundDesk', (Desk,), dict(site=Site(library, token, hosts)))
+    handler = type('BoundDesk', (Desk,), dict(site=Site(library, token, hosts, trust)))
     server = http.server.ThreadingHTTPServer(('127.0.0.1', port), handler)
     server.daemon_threads = True
     return server

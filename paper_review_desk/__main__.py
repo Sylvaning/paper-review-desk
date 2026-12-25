@@ -36,7 +36,9 @@ def main(argv=None) -> int:
     serve = commands.add_parser('serve', help='启动网站（默认命令）')
     serve.add_argument('--port', type=int, default=18765)
     serve.add_argument('--open', action='store_true', help='启动后打开浏览器')
-    serve.add_argument('--no-token', action='store_true', help='不要求口令；仅限只有你使用的电脑')
+    access = serve.add_mutually_exclusive_group()
+    access.add_argument('--token', action='store_true', help='总是要求口令；默认只对其他系统账户和经代理的访问要求')
+    access.add_argument('--no-token', action='store_true', help='从不要求口令；仅限只有你使用的电脑')
     serve.add_argument('--allow-host', action='append', default=[], metavar='域名', help='经隧道或反向代理访问时使用的域名，可重复')
     take = commands.add_parser('import', help='导入 Word 或 Markdown：第一份为正文，其余为补充文件')
     take.add_argument('files', nargs='+', type=Path)
@@ -82,8 +84,11 @@ def main(argv=None) -> int:
             from .server import create
             port = getattr(args, 'port', 18765)
             token = None if getattr(args, 'no_token', False) else library.token()
-            with create(library, port, token, {name.lower() for name in getattr(args, 'allow_host', [])}) as server:
-                url = f'http://127.0.0.1:{server.server_port}/' + (f'login?token={token}' if token else '')
+            hosts = {name.lower() for name in getattr(args, 'allow_host', [])}
+            # 用了其他域名就可能有别人经代理访问，此时不按账户放行
+            trust = not getattr(args, 'token', False) and not hosts
+            with create(library, port, token, hosts, trust) as server:
+                url = f'http://127.0.0.1:{server.server_port}/' + (f'login?token={token}' if token and not trust else '')
                 print(f'论文审稿台 {__version__}\n稿件库：{library.home}\n打开：{url}', flush=True)
                 if getattr(args, 'open', False):
                     webbrowser.open(url)

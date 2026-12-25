@@ -110,6 +110,7 @@
       $('#welcome').hidden = Boolean(papers.length);
       document.body.classList.toggle('empty-library', !papers.length);
       $('#papers').replaceChildren(...papers.map(card));
+      opening(papers);
       importMenu();
     } catch (error) { $('#papers').replaceChildren(make('p', {className: 'empty problem', textContent: error.message})); }
   }
@@ -125,6 +126,26 @@
     $('#example').disabled = true;
     try { location.href = (await send('/api/example', {})).url; }
     catch (error) { deskToast(`示例没有打开：${error.message}`, {bad: true}); $('#example').disabled = false; }
+  };
+
+  // 打开网站时默认进入哪里
+  async function opening(papers) {
+    const box = $('#opening'), pick = $('#opening-set');
+    box.hidden = !papers.length;
+    if (!papers.length) return;
+    try {
+      const {value} = await call('/api/entrance');
+      const files = papers.flatMap(paper => paper.documents.map(item => [`${paper.id}/${item.id}`, `${paper.title}，${item.name}`]));
+      const group = make('optgroup', {label: '总是同一份文件的最新版'}, ...files.map(([id, text]) => make('option', {value: id, textContent: text})));
+      pick.replaceChildren(make('option', {value: '', textContent: '上次看的文件的最新版'}), make('option', {value: 'list', textContent: '论文清单（本页）'}), group);
+      pick.value = value;
+      if (pick.selectedIndex < 0) pick.value = '';
+    } catch { box.hidden = true; }
+  }
+  $('#opening-set').onchange = async event => {
+    const pick = event.target;
+    try { await send('/api/entrance', {value: pick.value}); deskToast(`以后打开网站时进入：${pick.selectedOptions[0].textContent}`); }
+    catch (error) { deskToast(`没有保存：${error.message}`, {bad: true}); }
   };
 
   // 工作路径

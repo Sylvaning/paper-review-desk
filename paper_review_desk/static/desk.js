@@ -108,6 +108,21 @@
   deskMenu(homeLink, 'desk-menu desk-papers', (panel, close) => {
     const entry = (picture, name, href) => { const node = make('a', {href, onclick:() => close()}, icon(picture), make('span', {textContent:name})); node.setAttribute('role', 'menuitem'); return node; };
     panel.replaceChildren(others, make('hr'), entry('LibraryBig', '全部论文与设置', '/papers'), entry('FileUp', '导入论文', '/papers?do=import'), entry('SquarePen', '新写论文', '/papers?do=new'));
+    // 打开网站时默认进入哪里
+    const here = `${paper.id}/${deskContext.document}`, name = deskContext.documents.find(item => item.id === deskContext.document).name;
+    const choices = make('fieldset', {className:'opening'}, make('legend', {textContent:'下次打开网站时'}));
+    panel.append(make('hr'), choices);
+    fetch('/api/entrance', {cache:'no-store'}).then(response => response.json()).then(({value}) => {
+      const rows = [['', '上次看的文件'], [here, `总是这一份：${name}`], ['list', '论文清单']];
+      if (value && !rows.some(([id]) => id === value)) rows.splice(2, 0, [value, '已指定的另一份']);
+      choices.append(...rows.map(([id, text]) => make('label', {}, make('input', {type:'radio', name:'desk-opening', checked:id === value, onchange:async () => {
+        try {
+          const reply = await fetch('/api/entrance', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({value:id})});
+          if (!reply.ok) throw new Error((await reply.json()).error);
+          deskToast(id === here ? `以后打开网站，直接进入“${paper.title}”${name}的最新版` : id === 'list' ? '以后打开网站，先显示论文清单' : id ? '以后打开网站，进入指定的那一份' : '以后打开网站，进入上次看的文件的最新版');
+        } catch (error) { deskToast(`没有保存：${error.message}`, {bad:true}); }
+      }}), make('span', {textContent:text}))));
+    }).catch(() => choices.remove());
     fetch('/api/library', {cache:'no-store'}).then(response => response.json()).then(found => others.replaceChildren(...found.map(item => {
       const waiting = item.documents.reduce((sum, entry) => sum + entry.pending, 0);
       const node = entry(item.id === paper.id ? 'Check' : 'FileText', item.title, `/p/${item.id}/`);
@@ -734,7 +749,7 @@
     {at:'#btn-open-export', title:'第二步：交给 AI 修改', text:'写完批注点这里，确认要处理哪些，再选一个 AI 工具。数字是待处理的条数。'},
     {at:'[data-mode="diff"]', always:true, title:'第三步：核对改动', text:'AI 改完会存成新版，并自动切到“修订痕”。红色是删去的，绿色是新加的。不满意就再写批注。'},
     {at:'#desk-docs', title:'正文和补充文件', text:'在这里切换。正文提到的“图S1”“表S1”可以悬停预览。'},
-    {at:'#desk-home', title:'换一篇论文', text:'点论文名可以切换论文、导入稿件或新写一篇。'},
+    {at:'#desk-home', title:'换一篇论文', text:'点论文名可以切换论文、导入稿件或新写一篇，也可以设置下次打开网站时进入哪一份。'},
     {at:'#desk-tools', title:'其他功能', text:'投稿前检查、导出带批注的 Word 和备份都在“工具”里，这份引导也可以从这里重看。'},
   ]);
   render(document);

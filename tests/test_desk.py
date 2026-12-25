@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import socket
 import sys
 import tempfile
 import threading
@@ -18,7 +19,7 @@ from xml.dom.minidom import parseString
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from paper_review_desk import checks, engine, markdown, ooxml, revise, texmath, wordedit, wordread, wordstyle
+from paper_review_desk import checks, engine, markdown, ooxml, peer, revise, texmath, wordedit, wordread, wordstyle
 from paper_review_desk.library import Library, NotFound
 from paper_review_desk.ooxml import validate
 from paper_review_desk.server import create
@@ -309,6 +310,54 @@ class ServerTest(Served):
         self.call('/api/import?role=main&filename=a.docx', b'x', status=403, Origin=None)
         self.call('/static/../server.py', status=404)
         self.call('/static/%2e%2e/server.py', status=404)
+
+    def test_owner_needs_no_token(self):
+        site = self.server.RequestHandlerClass.site
+        site.trust = True
+        self.call('/api/library', Cookie=None)
+        self.call('/login?token=old', status=303, Cookie=None)  # 旧书签仍可用
+        self.assertEqual(self.headers['Location'], '/')
+        # 经代理转来的请求和其他账户仍要口令
+        self.call('/api/library', status=401, Cookie=None, X_Forwarded_For='10.0.0.2')
+        with mock.patch.object(peer, 'owner', return_value=False):
+            self.call('/api/library', status=401, Cookie=None)
+            self.call('/', status=303, Cookie=None, Accept='text/html')
+            self.assertEqual(self.headers['Location'], '/login')
+            self.call('/api/library')
+        # 其他网页不能读写，从链接点进来可以
+        self.call('/api/library', status=403, Cookie=None, Sec_Fetch_Site='cross-site', Sec_Fetch_Mode='no-cors', Sec_Fetch_Dest='script')
+        self.call('/api/workdir', dict(path=''), status=403, Cookie=None, Sec_Fetch_Site='same-site')
+        self.call('/papers', Cookie=None, Sec_Fetch_Site='cross-site', Sec_Fetch_Mode='navigate', Sec_Fetch_Dest='document')
+        self.call('/api/library', status=403, Cookie=None, Host='evil.example:80')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), '只有 Linux 能查到连接所属的账户')
+    def test_account_of_a_connection(self):
+        with socket.create_connection(('127.0.0.1', self.server.server_port)) as client:
+            port = client.getsockname()[1]
+            self.assertEqual(peer.account(port, self.server.server_port), os.getuid())
+            self.assertIsNone(peer.account(port, 1))
+            with mock.patch.object(peer, '_wsl', return_value=False), mock.patch.object(os, 'getuid', return_value=os.getuid() + 1):
+                self.assertFalse(peer.owner(port, self.server.server_port))
+
+    def test_what_opens_first(self):
+        def opens():
+            self.call('/', status=303)
+            return self.headers['Location']
+        one = self.load(sample.main_paper(), 'main', 'a.docx', title='甲')['paper']
+        two = self.load(sample.main_paper(), 'main', 'b.docx', title='乙')['paper']
+        self.call(f'/p/{two}/main/')
+        self.assertEqual(opens(), f'/p/{two}/main/')
+        self.assertEqual(self.call('/api/entrance', dict(value=f'{one}/main')), dict(value=f'{one}/main'))
+        self.call(f'/p/{two}/main/')
+        self.assertEqual(opens(), f'/p/{one}/main/')
+        self.call('/api/entrance', dict(value='p-00000000/main'), status=404)
+        self.call('/api/entrance', dict(value=1), status=409)
+        self.assertEqual(self.call('/api/entrance')['value'], f'{one}/main')
+        # 指定的那份移除后，回到上次打开的
+        self.call(f'/p/{one}/manage', dict(action='remove'))
+        self.assertEqual(opens(), f'/p/{two}/main/')
+        self.call('/api/entrance', dict(value='list'))
+        self.assertEqual(opens(), '/papers')
 
     def test_import_review_and_export(self):
         notes, _ = wordedit.with_comments(sample.main_paper(), [dict(quote='误差由0.42降至0.31', text='请补充样本量', author='导师')])

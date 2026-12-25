@@ -530,24 +530,41 @@ class Library:
         return value if isinstance(value, str) else ''
 
     def remember(self, **values: str) -> None:
-        """保存设置：workdir 工作路径，last 上次打开的文件，ai 上次使用的 AI 工具。"""
+        """保存设置：workdir 工作路径，open 默认打开什么，last 上次打开的文件，ai 上次使用的 AI 工具。"""
         with self.lock:
             now = self.settings()
             if any(now.get(name) != value for name, value in values.items()):
                 write_atomic(self.home / 'settings.json', json.dumps({**now, **values}, ensure_ascii=False).encode())
 
     def entrance(self) -> str:
-        """打开网站时直接进入的审阅页：上次打开的文件，否则最近更新的论文；没有论文时为空。"""
-        paper, _, document = self.setting('last').partition('/')
-        try:
-            item = self.paper(paper).document(document)
-            if item.versions():
-                return f'/p/{paper}/{document}/'
-        except (NotFound, ValueError):
-            pass
+        """打开网站时进入的页面，审阅页总是显示最新一版。
+
+        按设置进入论文清单或指定的文件；没有设置或那份文件已移除时，进入上次打开的文件，
+        否则为最近更新的论文。没有论文时为空。
+        """
+        chosen = self.setting('open')
+        if chosen == 'list':
+            return '/papers'
+        for place in (chosen, self.setting('last')):
+            paper, _, document = place.partition('/')
+            try:
+                if self.paper(paper).document(document).versions():
+                    return f'/p/{paper}/{document}/'
+            except (NotFound, ValueError):
+                pass
         found = [item.summary() for item in self.all() if item.documents]
         latest = max((item for item in found if item['updated']), key=lambda item: item['updated'], default=None)
         return f'/p/{latest["id"]}/main/' if latest else ''
+
+    def set_entrance(self, value) -> str:
+        """设置打开网站时进入哪里：空为上次打开的文件，list 为论文清单，<论文>/<文件> 为指定的一份。"""
+        if not isinstance(value, str):
+            raise ValueError('请求内容无效')
+        if value not in ('', 'list'):
+            paper, _, document = value.partition('/')
+            self.paper(paper).document(document)
+        self.remember(open=value)
+        return value
 
     def ready(self) -> Path | None:
         """工作路径；已设置但找不到时报错，不悄悄另建（可能是磁盘没有挂载）。"""

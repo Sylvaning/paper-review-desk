@@ -103,3 +103,5 @@ dialog label > input:not([type=checkbox]), dialog label > select { flex: 1; }
 #workdir .foot #workdir-reset { margin-right: auto; }
 @media (max-width: 900px) { #welcome { grid-template-columns: 1fr; gap: 30px; } .sheet { padding: 26px 24px; } .sheet figcaption { position: static; width: auto; } }
 @media (max-width: 640px) { .paper .top { flex-wrap: wrap; } .paper .name { flex-basis: 100%; } .bar { flex-wrap: wrap; } }
+#opening { margin-top: 10px; }
+#opening select { min-width: 0; max-width: 460px; padding: 4px 8px; font-size: 13px; }
