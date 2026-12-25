@@ -42,7 +42,10 @@
       panel.style.top = `${box.bottom + 6}px`;
       panel.style.maxHeight = `${innerHeight - box.bottom - 16}px`;
       panel.style.overflowY = 'auto';
-      panel.querySelector('[aria-checked="true"], button, a')?.focus({preventScroll: true});
+      // 列表很长时直接停在当前项
+      const chosen = panel.querySelector('[aria-checked="true"], [aria-current]');
+      if (chosen) panel.scrollTop = chosen.offsetTop - (panel.clientHeight - chosen.offsetHeight) / 2;
+      (chosen || panel.querySelector('button, a'))?.focus({preventScroll: true});
     });
     addEventListener('mousedown', event => { if (!panel.hidden && !panel.contains(event.target) && !button.contains(event.target)) close(); });
     panel.addEventListener('keydown', event => {

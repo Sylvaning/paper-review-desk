@@ -94,12 +94,27 @@
   const switcher = make('div', {id:'desk-docs'});
   switcher.setAttribute('role', 'group');
   switcher.setAttribute('aria-label', '选择文件');
+  // 有两份以上补充文件时收进下拉列表，份数再多也不会挤出顶栏
+  const extra = documents.filter(item => item.kind !== 'main'), folded = extra.length > 1;
   for (const item of documents) {
-    const link = make('a', {href:`${home}/${item.id}/`, title:item.name}, make('b', {textContent:item.name}));
+    const link = item.link = make('a', {href:`${home}/${item.id}/`, title:item.name}, make('b', {textContent:item.name}));
     if (item === here) link.setAttribute('aria-current', 'page');
     item.badge = make('span', {hidden:true});
     link.append(item.badge);
-    switcher.append(link);
+    if (!folded || item.kind === 'main') switcher.append(link);
+  }
+  const extraBadge = make('span', {hidden:true});
+  if (folded) {
+    const chosen = extra.includes(here);
+    const button = make('button', {type:'button', title:chosen ? here.name : '选择补充文件'}, make('b', {textContent:chosen ? here.name : `补充文件（${extra.length} 份）`}), extraBadge, icon('ChevronDown'));
+    if (chosen) button.setAttribute('aria-current', 'page');
+    switcher.append(button);
+    deskMenu(button, 'desk-menu desk-files', (panel, close) => {
+      for (const {link} of extra) { link.setAttribute('role', 'menuitem'); link.onclick = () => close(); }
+      const add = make('a', {href:`/papers?import=supplement&paper=${paper.id}`}, icon('FilePlus2'), '添加补充文件');
+      add.setAttribute('role', 'menuitem');
+      panel.replaceChildren(...extra.map(item => item.link), make('hr'), add);
+    });
   }
   // 论文名：点开可直接换到另一篇
   const homeLink = make('button', {type:'button', id:'desk-home', title:'切换论文'}, icon('BookOpen'), make('b', {textContent:paper.title}), icon('ChevronDown'));
@@ -130,8 +145,6 @@
       return node;
     }))).catch(() => {});
   });
-  const current = switcher.querySelector('[aria-current]');
-  switcher.scrollLeft = current.offsetLeft - switcher.offsetLeft - 20;
 
   // 批注导出：正文与全部补充文件合并为一份说明，由服务端生成，与论文目录中的“待处理批注.md”一致
   const outcomes = {applied:'已处理', partial:'部分处理', rejected:'不采纳', needs_confirm:'待确认'};
@@ -154,6 +167,11 @@
       item.badge.hidden = !count;
       item.badge.title = `${count} 条待处理批注`;
     }
+    // 正在看某份补充文件时显示这一份的条数，否则显示全部补充文件的
+    const waiting = (extra.includes(here) ? [here] : extra).reduce((sum, item) => sum + pending(item).length, 0);
+    extraBadge.textContent = waiting;
+    extraBadge.hidden = !waiting;
+    extraBadge.title = `${extra.includes(here) ? '这份' : '补充文件共'} ${waiting} 条待处理批注`;
     totalBadge.textContent = documents.reduce((sum, item) => sum + pending(item).length, 0);
     totalBadge.title = '';
     settle(document);
