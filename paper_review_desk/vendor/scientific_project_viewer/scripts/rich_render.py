@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Offline publication-grade renderer for scientific Markdown:
+- LaTeX display ($$...$$) and inline ($...$) math -> native HTML/CSS fractions, scripts, Greek symbols (zero CDN)
+- Markdown pipe tables -> clean academic three-line (booktabs) HTML tables with alignment & scroll wrapper
+- Safe chemical formula / ion / unit subscript & superscript styling for display layer only
+"""
+
+from __future__ import annotations
+
+import html
+import re
+
+LATEX_SYMBOLS = {
+    r"\times": "×",
+    r"\cdot": "·",
+    r"\pm": "±",
+    r"\mp": "∓",
+    r"\div": "÷",
+    r"\le": "≤",
+    r"\leq": "≤",
+    r"\ge": "≥",
+    r"\geq": "≥",
+    r"\neq": "≠",
+    r"\ne": "≠",
+    r"\approx": "≈",
+    r"\sim": "∼",
+    r"\equiv": "≡",
+    r"\propto": "∝",
+    r"\ll": "≪",
+    r"\gg": "≫",
+    r"\in": "∈",
+    r"\notin": "∉",
+    r"\subset": "⊂",
+    r"\subseteq": "⊆",
+    r"\cup": "∪",
+    r"\cap": "∩",
+    r"\forall": "∀",
+    r"\exists": "∃",
+    r"\nabla": "∇",
+    r"\to": "→",
+    r"\rightarrow": "→",
+    r"\Rightarrow": "⇒",
+    r"\leftarrow": "←",
+    r"\Leftarrow": "⇐",
+    r"\leftrightarrow": "↔",
+    r"\Leftrightarrow": "⇔",
+    r"\infty": "∞",
+    r"\partial": "∂",
+    r"\sum": "∑",
+    r"\prod": "∏",
+    r"\int": "∫",
+    r"\alpha": "α",
+    r"\beta": "β",
+    r"\gamma": "γ",
+    r"\Gamma": "Γ",
+    r"\delta": "δ",
+    r"\Delta": "Δ",
+    r"\epsilon": "ε",
+    r"\varepsilon": "ε",
+    r"\zeta": "ζ",
+    r"\eta": "η",
+    r"\theta": "θ",
+    r"\Theta": "Θ",
+    r"\kappa": "κ",
+    r"\lambda": "λ",
+    r"\Lambda": "Λ",
+    r"\mu": "μ",
+    r"\nu": "ν",
+    r"\xi": "ξ",
+    r"\pi": "π",
+    r"\Pi": "Π",
+    r"\rho": "ρ",
+    r"\sigma": "σ",
+    r"\Sigma": "Σ",
+    r"\tau": "τ",
+    r"\phi": "φ",
+    r"\varphi": "φ",
+    r"\Phi": "Φ",
+    r"\chi": "χ",
+    r"\psi": "ψ",
+    r"\Psi": "Ψ",
+    r"\omega": "ω",
+    r"\Omega": "Ω",
+    r"\degree": "°",
+    r"\circ": "°",
+    r"\permil": "‰",
+    r"\%": "%",
+    r"\$": "$",
+    r"\&": "&",
+    r"\#": "#",
+    r"\|": "|",
+    r"\{": "{",
+    r"\}": "}",
+    r"\,": " ",
+    r"\;": " ",
+    r"\:": " ",
+    r"\ ": " ",
+    r"\quad": "  ",
+    r"\qquad": "    ",
+    r"\left": "",
+    r"\right": "",
+}
+
+# Conservative cross-discipline allowlist for common chemical formulas, ions, isotopes & units
+CHEM_FORMULA_PATTERNS = (
+    (re.compile(r"\b(T?Fe)2(O)3\b"), r"\1<sub>2</sub>\2<sub>3</sub>"),
+    (re.compile(r"\b(Al)2(O)3\b"), r"\1<sub>2</sub>\2<sub>3</sub>"),
+    (re.compile(r"\b(Ca|Mg|Ba|Sr)(CO)3\b"), r"\1\2<sub>3</sub>"),
+    (re.compile(r"\b(Si|Ti|Mn|U|S|C|N)(O)2\b"), r"\1\2<sub>2</sub>"),
+    (re.compile(r"\b(Na|K|H)2(O)\b"), r"\1<sub>2</sub>\2"),
+    (re.compile(r"\b(H)2(O)2\b"), r"\1<sub>2</sub>\2<sub>2</sub>"),
+    (re.compile(r"\b(H)2(SO)4\b"), r"\1<sub>2</sub>\2<sub>4</sub>"),
+    (re.compile(r"\b(P)2(O)5\b"), r"\1<sub>2</sub>\2<sub>5</sub>"),
+    (re.compile(r"\b(C)(H)4\b"), r"\1\2<sub>4</sub>"),
+    (re.compile(r"\b(N)(H)3\b"), r"\1\2<sub>3</sub>"),
+    (re.compile(r"\b(N)(H)4(\+)"), r"\1\2<sub>4</sub><sup>\3</sup>"),
+    (re.compile(r"\b(N)(O)3(-)"), r"\1\2<sub>3</sub><sup>\3</sup>"),
+    (re.compile(r"\b(P)(O)4(3-)"), r"\1\2<sub>4</sub><sup>\3</sup>"),
+    (re.compile(r"\b(CO)3\b"), r"\1<sub>3</sub>"),
+    (re.compile(r"\b(SO)4\b"), r"\1<sub>4</sub>"),
+    (re.compile(r"\b(O|N|H)2\b(?![A-Za-z0-9])"), r"\1<sub>2</sub>"),
+    (re.compile(r"\b(Fe)(3\+|2\+)"), r"\1<sup>\2</sup>"),
+    (re.compile(r"\b(Ca|Mg|Mn|U|Cu|Zn|Pb)(2\+|4\+|6\+)"), r"\1<sup>\2</sup>"),
+    (re.compile(r"\b(La/Yb)N\b"), r"\1<sub>N</sub>"),
+    (re.compile(r"\b(mm|cm|km|m|µm|μm|nm)([23])\b"), r"\1<sup>\2</sup>"),
+    (re.compile(r"\b(m|cm|km|s|kg|mol|L)(-[123])\b"), r"\1<sup>\2</sup>"),
+    (re.compile(r"\bR2(?=\s*[=<>≤≥])"), r"<em>R</em><sup>2</sup>"),
+)
+
+DISPLAY_MATH_RE = re.compile(
+    r"^\s*\$\$(.+?)\$\$\s*(?:[\(（]\s*([A-Za-z0-9.\-]+)\s*[\)）])?\s*$",
+    re.DOTALL,
+)
+INLINE_MATH_RE = re.compile(r"(?<![\\$])\$(?!\$)((?:\\[^\r\n]|[^\\$\r\n])+?)\$(?!\$)")
+INLINE_SCRIPT_RE = re.compile(r"([_^])\{([^{}\r\n]+)\}")
+INLINE_SCIENTIFIC_RE = re.compile(f"{INLINE_MATH_RE.pattern}|{INLINE_SCRIPT_RE.pattern}")
+
+
+def _read_braced_group(s: str, pos: int) -> tuple[str, int]:
+    """Read `{...}` starting at pos (supporting nested braces), or a single token."""
+    n = len(s)
+    while pos < n and s[pos].isspace():
+        pos += 1
+    if pos >= n:
+        return "", pos
+    if s[pos] == "{":
+        depth = 0
+        start = pos + 1
+        i = pos
+        while i < n:
+            ch = s[i]
+            if ch == "\\" and i + 1 < n and s[i + 1] in "{}\\":
+                i += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return s[start:i], i + 1
+            i += 1
+        return s[start:], n
+    # Single command (including unary commands like \text{N}, \mathrm{N}, \mathbf{x}) or single char
+    if s[pos] == "\\":
+        m = re.match(r"\\[A-Za-z]+|\\.", s[pos:])
+        if m:
+            cmd = m.group(0)
+            after_cmd = pos + len(cmd)
+            if cmd in (r"\text", r"\mathrm", r"\rm", r"\operatorname", r"\mathbf", r"\boldsymbol", r"\bm", r"\bar", r"\overline", r"\hat", r"\tilde", r"\vec", r"\sqrt"):
+                arg, end_pos = _read_braced_group(s, after_cmd)
+                return f"{cmd}{{{arg}}}", end_pos
+            return cmd, after_cmd
+    return s[pos], pos + 1
+
+
+def render_latex_expr(expr: str) -> str:
+    """Recursively render a subset of scientific LaTeX math into clean semantic HTML."""
+    if re.search(r"\\(?:begin|binom|underset|overset)\b|\\sqrt\[", expr):
+        return f'<code class="math-raw">{html.escape(expr)}</code>'
+    out: list[str] = []
+    i = 0
+    n = len(expr)
+
+    while i < n:
+        ch = expr[i]
+        if ch.isspace():
+            if out and not out[-1].endswith(" "):
+                out.append(" ")
+            i += 1
+            continue
+
+        if ch == "\\":
+            m_cmd = re.match(r"\\([A-Za-z]+|[,;:% $&#|{}])", expr[i:])
+            if m_cmd:
+                cmd = "\\" + m_cmd.group(1)
+                i += len(m_cmd.group(0))
+                if cmd in (r"\text", r"\mathrm", r"\rm", r"\operatorname"):
+                    grp, i = _read_braced_group(expr, i)
+                    out.append(f'<span class="math-rm">{html.escape(grp)}</span>')
+                    continue
+                if cmd in (r"\mathbf", r"\boldsymbol", r"\bm"):
+                    grp, i = _read_braced_group(expr, i)
+                    out.append(f'<strong class="math-rm">{render_latex_expr(grp)}</strong>')
+                    continue
+                if cmd in (r"\bar", r"\overline"):
+                    grp, i = _read_braced_group(expr, i)
+                    out.append(f'<span style="text-decoration:overline">{render_latex_expr(grp)}</span>')
+                    continue
+                if cmd == r"\hat":
+                    grp, i = _read_braced_group(expr, i)
+                    out.append(f'{render_latex_expr(grp)}\u0302')
+                    continue
+                if cmd == r"\tilde":
+                    grp, i = _read_braced_group(expr, i)
+                    out.append(f'{render_latex_expr(grp)}\u0303')
+                    continue
+                if cmd == r"\vec":
+                    grp, i = _read_braced_group(expr, i)
+                    out.append(f'<strong class="math-rm">{render_latex_expr(grp)}</strong>')
+                    continue
+                if cmd in (r"\frac", r"\dfrac", r"\tfrac"):
+                    num, i = _read_braced_group(expr, i)
+                    den, i = _read_braced_group(expr, i)
+                    out.append(
+                        f'<span class="math-frac">'
+                        f'<span class="math-num">{render_latex_expr(num)}</span>'
+                        f'<span class="math-den">{render_latex_expr(den)}</span>'
+                        f"</span>"
+                    )
+                    continue
+                if cmd == r"\sqrt":
+                    grp, i = _read_braced_group(expr, i)
+                    out.append(f'<span class="math-sqrt">√<span class="math-rad">{render_latex_expr(grp)}</span></span>')
+                    continue
+                if cmd in LATEX_SYMBOLS:
+                    sym = LATEX_SYMBOLS[cmd]
+                    if sym:
+                        out.append(html.escape(sym))
+                    continue
+                # Unknown command: preserve raw LaTeX command instead of silently dropping backslash
+                out.append(f'<code class="math-raw">{html.escape(cmd)}</code>')
+                continue
+            i += 1
+            continue
+
+        if ch == "_":
+            grp, i = _read_braced_group(expr, i + 1)
+            out.append(f"<sub>{render_latex_expr(grp)}</sub>")
+            continue
+
+        if ch == "^":
+            grp, i = _read_braced_group(expr, i + 1)
+            out.append(f"<sup>{render_latex_expr(grp)}</sup>")
+            continue
+
+        if ch == "{":
+            grp, i = _read_braced_group(expr, i)
+            out.append(render_latex_expr(grp))
+            continue
+
+        if ch in ("+", "-", "=", "<", ">"):
+            out.append(f" {html.escape(ch)} ")
+            i += 1
+            continue
+
+        if ch.isalpha():
+            # Italicize single math variables, keep multi-letter identifiers upright
+            j = i
+            while j < n and expr[j].isalpha():
+                j += 1
+            word = expr[i:j]
+            if len(word) == 1:
+                out.append(f'<var class="math-var">{html.escape(word)}</var>')
+            else:
+                out.append(f'<span class="math-rm">{html.escape(word)}</span>')
+            i = j
+            continue
+
+        out.append(html.escape(ch))
+        i += 1
+
+    return re.sub(r"\s{2,}", " ", "".join(out)).strip()
+
+
+def apply_chemical_styling(html_text: str) -> str:
+    """Apply conservative subscript/superscript styling outside HTML tags."""
+    # Split on HTML tags so we never mutate attributes or existing tags
+    parts = re.split(r"(<[^>]+>)", html_text)
+    for idx in range(0, len(parts), 2):
+        seg = parts[idx]
+        if not seg:
+            continue
+        for pat, repl in CHEM_FORMULA_PATTERNS:
+            seg = pat.sub(repl, seg)
+        parts[idx] = seg
+    return "".join(parts)
+
+
+def is_markdown_table(para: str) -> bool:
+    lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return False
+    if "|" not in lines[0] or "|" not in lines[1]:
+        return False
+    sep = lines[1].strip().strip("|").replace(" ", "")
+    return bool(re.match(r"^[:\-|]+$", sep)) and "-" in sep
+
+
+def _split_table_row(line: str) -> list[str]:
+    """Split a Markdown table row while respecting escaped `\\|` inside cells."""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith(r"\|"):
+        s = s[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "\\" and i + 1 < n and s[i + 1] == "|":
+            buf.append("|")
+            i += 2
+            continue
+        if s[i] == "|":
+            cells.append("".join(buf).strip())
+            buf = []
+            i += 1
+            continue
+        buf.append(s[i])
+        i += 1
+    cells.append("".join(buf).strip())
+    return cells
+
+
+def render_inline_scientific(raw_text: str) -> str:
+    """Render inline Markdown + inline $...$ LaTeX + chemical/unit scripts to publication HTML."""
+    # Preserve formula and script content while applying Markdown to prose.
+    scientific_slots: list[str] = []
+
+    def stash_scientific(m: re.Match[str]) -> str:
+        if m[1] is not None:
+            rendered = f'<span class="math-inline">{render_latex_expr(m[1])}</span>'
+        else:
+            tag = "sup" if m[2] == "^" else "sub"
+            rendered = f"<{tag}>{html.escape(m[3])}</{tag}>"
+        idx = len(scientific_slots)
+        scientific_slots.append(rendered)
+        return f"\x00MATH{idx}\x00"
+
+    prose = INLINE_SCIENTIFIC_RE.sub(stash_scientific, raw_text)
+    prose = re.sub(r"^>\s+", "", prose)
+    prose = re.sub(r"\\([*_`\[\]])", r"\1", prose)
+    prose = re.sub(r"\\\s*$", "", prose, flags=re.MULTILINE)
+    prose = prose.replace("<br>", "\x00BR\x00").replace("<br/>", "\x00BR\x00").replace("<br />", "\x00BR\x00")
+    prose = prose.replace(r"\$", "$")
+
+    # 2. Escape prose & apply clean Markdown + common LaTeX prose formatting
+    out = html.escape(prose)
+    out = re.sub(r"\\textbf\{([^{}\n]+)\}", r"<strong>\1</strong>", out)
+    out = re.sub(r"\\(?:emph|textit)\{([^{}\n]+)\}", r"<em>\1</em>", out)
+    out = re.sub(r"\\textsuperscript\{([^{}\n]{1,16})\}", r"<sup>\1</sup>", out)
+    out = re.sub(r"\\textsubscript\{([^{}\n]{1,16})\}", r"<sub>\1</sub>", out)
+    out = re.sub(r"\\cite[pt]?\{([^{}\n]+)\}", r'<code class="tex-cite">[\1]</code>', out)
+    out = re.sub(r"\\eqref\{([^{}\n]+)\}", r'<code class="tex-cite">(\1)</code>', out)
+    out = re.sub(r"\\ref\{([^{}\n]+)\}", r'<code class="tex-cite">\1</code>', out)
+    out = out.replace(r"\%", "%")
+    out = re.sub(r"\*\*([^*\n]+)\*\*", r"<strong>\1</strong>", out)
+    out = re.sub(r"(?<!\*)\*([^*\s\n][^*\n]*?[^*\s\n])\*(?!\*)", r"<em>\1</em>", out)
+    out = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", out)
+    out = apply_chemical_styling(out)
+    out = out.replace("\x00BR\x00", "<br>")
+
+    # 3. Restore rendered formulas and scripts.
+    for idx, m_html in enumerate(scientific_slots):
+        out = out.replace(f"\x00MATH{idx}\x00", m_html)
+    return out
+
+
+def table_cells(para: str) -> list[list[str]]:
+    lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+    return [_split_table_row(ln) for ln in lines]
+
+
+def render_markdown_table(para: str, changed: dict[tuple[int, int], str] | None = None) -> str:
+    lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+    headers = _split_table_row(lines[0])
+    align_cells = _split_table_row(lines[1])
+    aligns: list[str] = []
+    for ac in align_cells:
+        c = ac.strip()
+        if c.startswith(":") and c.endswith(":"):
+            aligns.append("center")
+        elif c.endswith(":"):
+            aligns.append("right")
+        else:
+            aligns.append("left")
+
+    body_rows_cells = [_split_table_row(row_ln) for row_ln in lines[2:]]
+    max_cols = max([len(headers)] + [len(r) for r in body_rows_cells])
+
+    thead_cells = []
+    for idx in range(max_cols):
+        h = headers[idx] if idx < len(headers) else ""
+        al = aligns[idx] if idx < len(aligns) else "left"
+        thead_cells.append(f'<th style="text-align:{al}">{render_inline_scientific(h)}</th>')
+
+    tbody_rows = []
+    for row, cells in enumerate(body_rows_cells):
+        tds = []
+        for idx in range(max_cols):
+            val = cells[idx] if idx < len(cells) else ""
+            al = aligns[idx] if idx < len(aligns) else "left"
+            rendered = changed.get((row, idx)) if changed else None
+            if rendered is None:
+                rendered = render_inline_scientific(val)
+            tds.append(f'<td style="text-align:{al}">{rendered}</td>')
+        tbody_rows.append(f"<tr>{''.join(tds)}</tr>")
+
+    return (
+        '<div class="sci-table-wrap">'
+        '<table class="sci-table">'
+        f"<thead><tr>{''.join(thead_cells)}</tr></thead>"
+        f"<tbody>{''.join(tbody_rows)}</tbody>"
+        "</table></div>"
+    )
+
+
+def render_rich_block(para: str) -> tuple[str, str]:
+    """Render a paragraph block and return (block_kind, html_str).
+    block_kind is one of: 'math' | 'table' | 'eq' | 'text'.
+    """
+    stripped = para.strip()
+
+    # 1. Display LaTeX math block: $$...$$ (1)
+    m_math = DISPLAY_MATH_RE.match(stripped)
+    if m_math:
+        expr_html = render_latex_expr(m_math.group(1))
+        num = m_math.group(2)
+        num_html = f'<span class="math-eqno">({html.escape(num)})</span>' if num else ""
+        return (
+            "math",
+            f'<div class="math-block"><div class="math-expr">{expr_html}</div>{num_html}</div>',
+        )
+
+    # 2. Markdown booktabs table
+    if is_markdown_table(stripped):
+        return "table", render_markdown_table(stripped)
+
+    # 3. Single-line block equation written as `> **Eq. (1):** ...`
+    m_eq = re.match(r"^>\s*\*\*Eq\.\s*\((\d+)\)\s*:\*\*\s*`?(.+?)`?\s*$", stripped)
+    if m_eq:
+        eq_num = m_eq.group(1)
+        eq_body = render_inline_scientific(m_eq.group(2))
+        return (
+            "math",
+            f'<div class="math-block"><div class="math-expr math-expr--text">{eq_body}</div>'
+            f'<span class="math-eqno">({html.escape(eq_num)})</span></div>',
+        )
+
+    # 4. Normal scientific prose paragraph
+    return "text", render_inline_scientific(stripped)

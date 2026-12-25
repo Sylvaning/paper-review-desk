@@ -1,0 +1,7 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>论文审稿台 · 登录</title>
+<script src="/static/theme.js?{{TAG}}"></script><link rel="stylesheet" href="/static/themes.css?{{TAG}}"><link rel="stylesheet" href="/static/home.css?{{TAG}}"></head>
+<body><main style="max-width:460px;padding-top:14vh"><section class="paper" style="padding:22px"><h2 style="margin-bottom:12px">论文审稿台</h2>
+<p class="note">输入访问口令。口令在启动时打印的地址中，也保存在稿件库的 token 文件里。</p>
+<form method="post" action="/login" style="display:flex;gap:8px;margin:14px 0 6px"><input type="password" name="token" aria-label="访问口令" autocomplete="current-password" required autofocus style="flex:1"><button class="primary">进入</button></form>
+<p class="note problem" role="alert">{{MESSAGE}}</p></section></main></body></html>

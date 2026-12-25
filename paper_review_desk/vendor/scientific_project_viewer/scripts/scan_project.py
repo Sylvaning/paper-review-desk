@@ -1,0 +1,3479 @@
+#!/usr/bin/env python3
+"""Read-only scientific review workbench generator (Plan A + Plan B)."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import dataclasses
+import datetime as dt
+import difflib
+import hashlib
+import html
+import io
+from itertools import groupby
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import webbrowser
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from history_extractor import extract_project_history, normalize_section_key  # noqa: E402
+from live_server import LiveWorkbenchState, default_inbox_path, is_path_within, run_live_server  # noqa: E402
+from paperdiff_omml import M_NS as OMML_NAMESPACE, omml_to_latex  # noqa: E402
+from measurement_changes import find_measurement_changes  # noqa: E402
+from rich_render import (INLINE_MATH_RE, INLINE_SCIENTIFIC_RE, apply_chemical_styling, render_inline_scientific,
+                         render_rich_block, render_markdown_table, table_cells)  # noqa: E402
+from word_discovery import WordIndex, compare_indexes, is_auxiliary  # noqa: E402
+
+# =============================================================================
+# Constants & Heuristics
+# =============================================================================
+
+SKIP_DIRS = {
+    ".git",
+    ".agents",
+    ".codex",
+    ".claude",
+    ".cursor",
+    ".vscode",
+    ".idea",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    "venv",
+    "_archive",
+    "local-preview",
+    ".pytest_cache",
+    ".mypy_cache",
+}
+
+TEXT_EXTS = {".md", ".tex", ".txt", ".rst"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".tif", ".tiff", ".pdf"}
+IMAGE_PRIORITY = {".png": 6, ".jpg": 5, ".jpeg": 5, ".webp": 4, ".tif": 3, ".tiff": 3, ".svg": 2, ".pdf": 1}
+
+MAX_TEXT_READ_BYTES = 2 * 1024 * 1024
+MAX_PREVIEW_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_DIFF_PARAGRAPH_TOKENS = 4000
+DIFF_WORD_RATIO_THRESHOLD = 0.35
+
+NOISE_FILENAMES = {
+    "agents.md",
+    "claude.md",
+    "gemini.md",
+    "readme.md",
+    "changelog.md",
+    "task_manager.md",
+    "research_log.md",
+    "project_context.md",
+    "manuscript-context.md",
+    "manuscript-session-handoff.md",
+    "venue-profile.md",
+    "style-profile.md",
+    "index.md",
+    "revision_ledger.jsonl",
+    ".gitignore",
+}
+
+NOISE_PREFIXES = (".manuscript_lint", ".git", ".env")
+NOISE_DIR_HINTS = {".agents", ".codex", "scripts", "__pycache__", "logs", "tmp", "temp"}
+
+NON_MANUSCRIPT_NAME_HINTS = (
+    "supplementary",
+    "supplement",
+    "cover_letter",
+    "cover-letter",
+    "coverletter",
+    "highlights",
+    "response",
+    "rebuttal",
+    "peer_review",
+    "peer-review",
+    "review_report",
+    "review-report",
+    "audit",
+    "editorial",
+    "checklist",
+    "guide_for_authors",
+    "index",
+    "readme",
+    "changelog",
+    "task_manager",
+    "research_log",
+    "handoff",
+    "context",
+    "profile",
+    "blueprint",
+    "蓝图",
+    "盘点",
+    "审查",
+    "审稿意见",
+    "审稿报告",
+    "建议",
+    "清单",
+    "知识库",
+    "实验记录",
+    "工作方案",
+)
+
+MANUSCRIPT_POSITIVE_HINTS = (
+    "manuscript",
+    "paper",
+    "draft",
+    "thesis",
+    "article",
+    "主稿",
+    "论文",
+    "正文",
+    "初稿",
+    "修改稿",
+    "终稿",
+)
+
+FIGURE_EXCLUDE_DIR_HINTS = (
+    "参考",
+    "范例",
+    "样板",
+    "reference",
+    "literature",
+    "papers",
+    "历史",
+    "history",
+    "old",
+    "bak",
+    "archive",
+    "tmp",
+    "temp",
+    "source_assets",
+    "文献",
+    "versions",
+    "peer_review",
+    "bakeoff",
+)
+
+BACKUP_PATTERNS = (
+    re.compile(r"(^|[._-])bak([._-]|$)", re.IGNORECASE),
+    re.compile(r"\.tmp$", re.IGNORECASE),
+    re.compile(r"^~\$"),
+    re.compile(r"(^|[._-])(old|backup|copy|副本)([._-]|$)", re.IGNORECASE),
+)
+
+VERSION_PATTERNS = (
+    re.compile(r"(?:^|[_\-\s])v(\d{1,3})(?:[_\-\s.]|$)", re.IGNORECASE),
+    re.compile(r"(?:^|[_\-\s])rev(\d{1,3})(?:[_\-\s.]|$)", re.IGNORECASE),
+    re.compile(r"第(\d{1,2})版"),
+)
+
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+TOKEN_RE = re.compile(
+    r"[\u4e00-\u9fff]|[A-Za-z0-9]+(?:[._/-][A-Za-z0-9]+)*|\s+|.",
+    re.DOTALL,
+)
+HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
+TEX_SECTION_RE = re.compile(r"^\\(?:chapter|(?:sub)*section|paragraph)\*?\{(.+?)\}")
+FIGURE_ID_RE = re.compile(
+    r"(?:^|[_\-\s/\\])(?:fig(?:ure)?\.?[_\-\s]?([sS]?\d{1,3}(?:[a-z](?=[_\-\s.]|$))?)|图[_\-\s]?([sS]?\d{1,3}(?:[a-z](?=[_\-\s.]|$))?))",
+    re.IGNORECASE,
+)
+
+
+# =============================================================================
+# Data Models
+# =============================================================================
+
+
+@dataclasses.dataclass
+class FileEntry:
+    abs_path: Path
+    rel_path: str
+    name: str
+    stem: str
+    ext: str
+    size: int
+    mtime: float
+    version: int | None
+    family_key: str
+    is_noise: bool
+    lang: str | None = None
+    word_count: int = 0
+    is_text: bool = False
+
+
+@dataclasses.dataclass
+class DiffParagraph:
+    kind: str  # "equal" | "replace" | "insert" | "delete"
+    html_content: str
+    added_units: int
+    deleted_units: int
+    clean_html: str = ""
+    before_html: str = ""
+    plain_text: str = ""
+    para_index: int = 0
+    target_para_index: int | None = None
+    block_kind: str = "text"  # "text" | "math" | "table"
+    measurement_changes: list[dict[str, str | int]] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class DiffSection:
+    heading: str
+    paragraphs: list[DiffParagraph]
+    added_units: int
+    deleted_units: int
+    prev_heading: str | None = None
+    section_id: str = ""
+    section_key: str = ""
+    has_changes: bool = False
+
+
+@dataclasses.dataclass
+class CompareBaseline:
+    id: str
+    label: str
+    pair_label: str
+    prev_rel: str | None
+    source_kind: str  # "workspace" | "version" | "none"
+    sections: list[DiffSection]
+    total_added: int
+    total_deleted: int
+
+
+@dataclasses.dataclass
+class ManuscriptDiff:
+    lang: str
+    curr_rel: str
+    prev_rel: str | None
+    pair_label: str
+    source_kind: str  # "workspace" | "version" | "none"
+    sections: list[DiffSection]
+    total_added: int
+    total_deleted: int
+    content_hash: str = ""
+    compare_baselines: list[CompareBaseline] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class FigureVersion:
+    id: str
+    label: str
+    date: str
+    size: str
+    rel_path: str
+    abs_path: Path | None = None
+    thumb_src: str = ""
+    full_src: str = ""
+
+
+@dataclasses.dataclass
+class FigureItem:
+    label: str
+    sort_key: tuple[int, int, str]
+    rel_path: str
+    abs_path: Path
+    size: int
+    mtime: float
+    previewable: bool
+    format_tag: str = ""
+    thumb_src: str = ""
+    full_src: str = ""
+    versions: list[FigureVersion] = dataclasses.field(default_factory=list)
+    embedded: bool = False
+
+
+@dataclasses.dataclass
+class CompanionItem:
+    role: str
+    name: str
+    rel_path: str
+    abs_path: Path
+    size: int
+
+
+@dataclasses.dataclass
+class ArchiveCandidate:
+    rel_path: str
+    name: str
+    size: int
+    mtime: float
+    category: str
+
+
+@dataclasses.dataclass
+class DecisionItem:
+    title: str
+    body: str
+
+
+# =============================================================================
+# Utility Helpers
+# =============================================================================
+
+
+def format_size(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.0f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def format_mtime(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+
+
+def format_date(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+
+
+def format_parent_dir(rel_path: str) -> str:
+    parent = Path(rel_path).parent.as_posix()
+    return "" if parent in ("", ".") else f"{parent}/"
+
+
+def short_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+
+def compute_project_id(root: Path) -> str:
+    """Stable project identity decoupled from active manuscript filename/version bumps."""
+    return short_hash(os.path.normcase(str(root.resolve())))
+
+
+def resolve_safe_in_root(root: Path, raw_rel: str) -> Path | None:
+    """Resolve a relative path strictly inside root; reject absolute paths, '..' escapes, and out-of-root symlinks."""
+    cleaned = raw_rel.strip().replace("\\", "/")
+    if not cleaned:
+        return None
+    p = Path(cleaned)
+    if p.is_absolute() or cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
+        return None
+    cand = root / p
+    if not is_path_within(cand, root):
+        return None
+    try:
+        return cand.resolve()
+    except OSError:
+        return None
+
+
+def safe_read_text(path: Path, max_bytes: int = MAX_TEXT_READ_BYTES) -> str | None:
+    try:
+        st = path.stat()
+        if st.st_size > max_bytes:
+            return None
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw[:4096]:
+        return None
+    for enc in ("utf-8", "utf-8-sig", "gb18030", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def _extract_docx_para_text(p_el: ET.Element, ns: dict[str, str]) -> str:
+    """Read the final text projection, preserving scientific run and formula structure."""
+    w_ns = f"{{{ns['w']}}}"
+    removed = {f"{w_ns}del", f"{w_ns}moveFrom"}
+    accepted = {f"{w_ns}ins", f"{w_ns}moveTo"}
+    breaks = {f"{w_ns}tab", f"{w_ns}br"}
+    text_tags = {f"{w_ns}t", f"{OMML_NAMESPACE}t"}
+    script_markers = {"superscript": "^", "subscript": "_"}
+    runs: list[tuple[str, str]] = []
+
+    def formula_source(el: ET.Element) -> str:
+        # Unwrap accepted Word revisions embedded inside the formula before
+        # passing it to the converter. Bound recursion for malformed documents.
+        def final_nodes(node: ET.Element, depth: int = 0):
+            if node.tag in removed or depth >= 64:
+                return
+            if node.tag in accepted:
+                for child in node:
+                    yield from final_nodes(child, depth + 1)
+                return
+            copied = ET.Element(node.tag, node.attrib)
+            copied.text = node.text
+            copied.extend(child for n in node for child in final_nodes(n, depth + 1))
+            yield copied
+
+        return omml_to_latex(next(final_nodes(el)))
+
+    def walk(el: ET.Element, script: str = "", depth: int = 0) -> None:
+        if el.tag in removed or depth >= 64:
+            return
+        if el.tag in (f"{OMML_NAMESPACE}oMath", f"{OMML_NAMESPACE}oMathPara"):
+            formula = formula_source(el)
+            if formula:
+                if runs and runs[-1][0] == "math":
+                    runs.append(("", " "))
+                runs.append(("math", f"${formula}$"))
+            return
+        if el.tag in text_tags and el.text:
+            runs.append((script, el.text))
+            return
+        if el.tag in breaks:
+            runs.append(("", " "))
+            return
+        if el.tag == f"{w_ns}rPr":
+            return
+        if el.tag == f"{w_ns}r":
+            align = el.find("./w:rPr/w:vertAlign", ns)
+            script = script_markers.get(align.get(f"{w_ns}val", ""), "") if align is not None else ""
+        for child in el:
+            walk(child, script, depth + 1)
+
+    walk(p_el)
+    out = []
+    for script, group in groupby(runs, key=lambda run: run[0]):
+        text = "".join(value for _, value in group)
+        if script in ("^", "_"):
+            text = re.sub(r"[^{}\s](?:[^{}\r\n]*[^{}\s])?", lambda match: f"{script}{{{match[0]}}}", text)
+        elif not script:
+            text = text.replace("$", r"\$")
+        out.append(text)
+    return "".join(out).strip()
+
+
+def _extract_docx_table_md(tbl_el: ET.Element, ns: dict[str, str]) -> str | None:
+    """Convert a Word <w:tbl> into a clean Markdown booktabs table block."""
+    rows: list[list[str]] = []
+    for tr in tbl_el.findall("./w:tr", ns):
+        cells: list[str] = []
+        for tc in tr.findall("./w:tc", ns):
+            p_texts = [_extract_docx_para_text(p, ns) for p in tc.findall(".//w:p", ns)]
+            val = " ".join(t for t in p_texts if t).replace("|", r"\|")
+            cells.append(val)
+        if any(c.strip() for c in cells):
+            rows.append(cells)
+    if not rows:
+        return None
+    width = max(len(r) for r in rows)
+    norm_rows = [r + [""] * (width - len(r)) for r in rows]
+    lines = [
+        "| " + " | ".join(norm_rows[0]) + " |",
+        "| " + " | ".join("---" for _ in range(width)) + " |",
+    ]
+    for r in norm_rows[1:]:
+        lines.append("| " + " | ".join(r) + " |")
+    return "\n".join(lines)
+
+
+def extract_docx_text_safe(path: Path) -> str | None:
+    """Bounded stdlib extractor for .docx body paragraphs, tables, and tracked insertions."""
+    try:
+        if path.stat().st_size > 15 * 1024 * 1024:
+            return None
+        with zipfile.ZipFile(path, "r") as zf:
+            if "word/document.xml" not in zf.namelist():
+                return None
+            info = zf.getinfo("word/document.xml")
+            if info.file_size > 5 * 1024 * 1024:
+                return None
+            xml_bytes = zf.read(info)
+        if b"<!DOCTYPE" in xml_bytes[:1024] or b"<!ENTITY" in xml_bytes[:1024]:
+            return None
+        root_el = ET.fromstring(xml_bytes)
+    except (OSError, zipfile.BadZipFile, ET.ParseError, KeyError, RuntimeError):
+        return None
+
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    w_ns = f"{{{ns['w']}}}"
+    body = root_el.find("./w:body", ns)
+    if body is None:
+        return None
+
+    blocks: list[str] = []
+    def blocks_in(parent: ET.Element, depth: int = 0):
+        for el in parent:
+            if el.tag == f"{w_ns}sdt":
+                content = el.find("w:sdtContent", ns)
+                if content is not None and depth < 16:
+                    yield from blocks_in(content, depth + 1)
+            else:
+                yield el
+
+    for child in blocks_in(body):
+        if child.tag == f"{OMML_NAMESPACE}oMathPara":
+            line = _extract_docx_para_text(child, ns)
+            if line:
+                blocks.append(f"$${line[1:-1]}$$")
+        elif child.tag == f"{w_ns}p":
+            line = _extract_docx_para_text(child, ns)
+            if not line:
+                continue
+            pstyle = child.find("./w:pPr/w:pStyle", ns)
+            style_val = (pstyle.attrib.get(f"{w_ns}val") or "").lower() if pstyle is not None else ""
+            if re.fullmatch(r"(?:references?|参考文献)\s*[:：]?", line, re.I):
+                blocks.append(f"## {line}")
+            elif "heading1" in style_val or style_val == "1":
+                blocks.append(f"## {line}")
+            elif "heading2" in style_val or style_val == "2":
+                blocks.append(f"### {line}")
+            elif "heading3" in style_val or style_val == "3":
+                blocks.append(f"#### {line}")
+            else:
+                blocks.append(line)
+        elif child.tag == f"{w_ns}tbl":
+            tbl_md = _extract_docx_table_md(child, ns)
+            if tbl_md:
+                blocks.append(tbl_md)
+    return "\n\n".join(blocks) if blocks else None
+
+
+def extract_docx_comments_safe(path: Path) -> list[DecisionItem]:
+    """Extract native Word review comments from word/comments.xml (read-only, bounded)."""
+    try:
+        if path.stat().st_size > 15 * 1024 * 1024:
+            return []
+        with zipfile.ZipFile(path, "r") as zf:
+            if "word/comments.xml" not in zf.namelist():
+                return []
+            info = zf.getinfo("word/comments.xml")
+            if info.file_size > 2 * 1024 * 1024:
+                return []
+            xml_bytes = zf.read(info)
+        if b"<!DOCTYPE" in xml_bytes[:1024] or b"<!ENTITY" in xml_bytes[:1024]:
+            return []
+        root_el = ET.fromstring(xml_bytes)
+    except (OSError, zipfile.BadZipFile, ET.ParseError, KeyError, RuntimeError):
+        return []
+
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    w_ns = f"{{{ns['w']}}}"
+    items: list[DecisionItem] = []
+    for c_el in root_el.findall(".//w:comment", ns):
+        author = (c_el.attrib.get(f"{w_ns}author") or "Word 批注").strip()
+        p_texts = [_extract_docx_para_text(p, ns) for p in c_el.findall(".//w:p", ns)]
+        body = " ".join(t for t in p_texts if t).strip()
+        if not body:
+            continue
+        if len(body) > 160:
+            body = body[:158].rstrip(" ,;，；") + "…"
+        items.append(DecisionItem(title=f"Word 批注 · {author}", body=body))
+        if len(items) >= 8:
+            break
+    return items
+
+
+TEX_INCLUDE_RE = re.compile(r"^\s*\\(?:input|include)\{([^{}\n]+)\}\s*$")
+
+
+def read_tex_with_includes(
+    root: Path,
+    path: Path,
+    _depth: int = 0,
+    _seen: set[Path] | None = None,
+    used_deps: set[str] | None = None,
+) -> str | None:
+    """Read a .tex manuscript and safely inline \\input{} / \\include{} sub-files strictly inside root."""
+    if _depth > 3:
+        return None
+    resolved = path.resolve()
+    if not is_path_within(resolved, root):
+        return None
+    seen = set(_seen or set())
+    if resolved in seen:
+        return None
+    seen.add(resolved)
+    if used_deps is not None:
+        try:
+            used_deps.add(resolved.relative_to(root.resolve()).as_posix())
+        except ValueError:
+            pass
+
+    raw = safe_read_text(resolved)
+    if raw is None:
+        return None
+
+    out_lines: list[str] = []
+    for line in raw.splitlines():
+        m = TEX_INCLUDE_RE.match(line)
+        if m:
+            target_raw = m.group(1).strip()
+            candidates = [target_raw] if target_raw.lower().endswith(".tex") else [target_raw + ".tex", target_raw]
+            inlined = False
+            for cand_name in candidates:
+                # Resolve relative to current .tex directory first, then project root
+                rel_from_dir = (resolved.parent / cand_name)
+                if is_path_within(rel_from_dir, root) and rel_from_dir.is_file():
+                    sub = read_tex_with_includes(root, rel_from_dir, _depth=_depth + 1, _seen=seen, used_deps=used_deps)
+                    if sub is not None:
+                        out_lines.append("")
+                        out_lines.append(sub)
+                        out_lines.append("")
+                        inlined = True
+                        break
+                rel_from_root = resolve_safe_in_root(root, cand_name)
+                if rel_from_root and rel_from_root.is_file():
+                    sub = read_tex_with_includes(root, rel_from_root, _depth=_depth + 1, _seen=seen, used_deps=used_deps)
+                    if sub is not None:
+                        out_lines.append("")
+                        out_lines.append(sub)
+                        out_lines.append("")
+                        inlined = True
+                        break
+            if inlined:
+                continue
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def read_manuscript_text(root: Path, path: Path, used_deps: set[str] | None = None) -> str | None:
+    """Unified safe manuscript text reader across Markdown, multi-file LaTeX, plain text, and DOCX."""
+    ext = path.suffix.lower()
+    if ext == ".docx":
+        return extract_docx_text_safe(path)
+    if ext == ".tex":
+        return read_tex_with_includes(root, path, used_deps=used_deps)
+    return safe_read_text(path)
+
+
+def detect_lang_and_count(text: str, name: str) -> tuple[str, int]:
+    sample = text[:3000]
+    cjk_chars = len(CJK_RE.findall(sample))
+    non_ws = len(re.sub(r"\s+", "", sample)) or 1
+    cjk_ratio = cjk_chars / non_ws
+    lower = name.lower()
+    if cjk_ratio >= 0.15 or "_zh" in lower or "-zh" in lower or "中文" in name:
+        total_cjk = len(CJK_RE.findall(text))
+        total_en = len(re.findall(r"[A-Za-z0-9]+", text))
+        return "zh", total_cjk + total_en
+    words = len(re.findall(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", text))
+    return "en", words
+
+
+def extract_version(stem: str) -> int | None:
+    for pat in VERSION_PATTERNS:
+        m = pat.search(stem)
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                pass
+    return None
+
+
+def compute_family_key(rel_path: str) -> str:
+    p = Path(rel_path)
+    stem = p.stem.lower()
+    stem = re.sub(r"(?:^|[_\-\s])v\d{1,3}(?=[_\-\s.]|$)", "", stem)
+    stem = re.sub(r"(?:^|[_\-\s])rev\d{1,3}(?=[_\-\s.]|$)", "", stem)
+    stem = re.sub(r"第\d{1,2}版", "", stem)
+    stem = re.sub(r"(?:_|-|\s)?20\d{2}[-_]?\d{2}[-_]?\d{2}", "", stem)
+    stem = re.sub(r"[_\-\s]+(final|draft|clean|改|修改稿|初稿|终稿|定稿)$", "", stem)
+    stem = re.sub(r"[_\-\s]+", "_", stem).strip("_")
+    parent = p.parent.as_posix().lower()
+    return f"{parent}/{stem}{p.suffix.lower()}"
+
+
+def is_noise_path(rel_path: str) -> bool:
+    p = Path(rel_path)
+    name_low = p.name.lower()
+    if name_low in NOISE_FILENAMES:
+        return True
+    if any(name_low.startswith(pref) for pref in NOISE_PREFIXES):
+        return True
+    parts_low = [part.lower() for part in p.parts[:-1]]
+    if any(part in NOISE_DIR_HINTS for part in parts_low):
+        return True
+    if p.suffix.lower() in {".py", ".sh", ".ps1", ".bat", ".json", ".jsonl", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".log"}:
+        return True
+    return False
+
+
+def is_backup_name(name: str) -> bool:
+    return any(pat.search(name) for pat in BACKUP_PATTERNS)
+
+
+def strip_md_inline(text: str) -> str:
+    text = re.sub(r"^>\s+", "", text)
+    text = re.sub(r"\\([*_`\[\]])", r"\1", text)
+    text = re.sub(r"\\\s*$", "", text, flags=re.MULTILINE)
+    text = INLINE_MATH_RE.sub(r"\1", text).replace(r"\$", "$")
+    text = text.replace(r"\to", "→")
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    text = re.sub(r"\*([^*\s][^*]*?)\*", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def clean_md_source(text: str) -> str:
+    """Clean raw markdown escape artifacts before tokenization so reading/diff surfaces never leak raw tokens."""
+    out = re.sub(r"^>\s+", "", text)
+    out = re.sub(r"\\([*_`\[\]])", r"\1", out)
+    out = re.sub(r"\\\s*$", "", out, flags=re.MULTILINE)
+    out = re.sub(r"`([^`\n]+)`", r"\1", out)
+    out = re.sub(r"\$([^$\n]+)\$", lambda m: m.group(1).replace(r"\to", "→"), out)
+    return out
+
+
+def render_inline_md(escaped_text: str) -> str:
+    out = re.sub(r"^&gt;\s+", "", escaped_text)
+    out = re.sub(r"\\([*_`\[\]])", r"\1", out)
+    out = re.sub(r"\*\*([^*\n]+)\*\*", r"<strong>\1</strong>", out)
+    out = re.sub(r"(?<!\*)\*([^*\s\n][^*\n]*?[^*\s\n])\*(?!\*)", r"<em>\1</em>", out)
+    out = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", out)
+    out = re.sub(r"\^\{([^}\n]{1,12})\}", r"<sup>\1</sup>", out)
+    out = re.sub(r"_\{([^}\n]{1,12})\}", r"<sub>\1</sub>", out)
+    return out
+
+
+def render_asset_bytes(path: Path, variant: str = "full") -> tuple[bytes, str] | None:
+    """Render an image asset to bytes for /api/asset (supports Pillow resize/TIFF->JPEG or raw passthrough)."""
+    ext = path.suffix.lower()
+    if ext == ".pdf":
+        return None
+    if ext == ".svg":
+        try:
+            return path.read_bytes(), "image/svg+xml"
+        except OSError:
+            return None
+
+    max_dim = 320 if variant == "thumb" else 1400
+    quality = 76 if variant == "thumb" else 84
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(path) as img:
+            if img.mode in ("RGBA", "LA", "P"):
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                rgba = img.convert("RGBA")
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            else:
+                rgb = img.convert("RGB")
+            rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+            return buf.getvalue(), "image/jpeg"
+    except Exception:
+        pass
+
+    if ext in {".tif", ".tiff"}:
+        return None
+    try:
+        raw = path.read_bytes()
+        mime, _ = mimetypes.guess_type(str(path))
+        return raw, (mime or "image/png")
+    except OSError:
+        return None
+
+
+def encode_image_data_uri(path: Path, max_dim: int, quality: int = 82) -> str | None:
+    ext = path.suffix.lower()
+    if ext == ".pdf":
+        return None
+    if ext == ".svg":
+        try:
+            raw = path.read_bytes()
+            if len(raw) <= 350 * 1024:
+                return "data:image/svg+xml;base64," + base64.b64encode(raw).decode("ascii")
+        except OSError:
+            return None
+        return None
+
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(path) as img:
+            if img.mode in ("RGBA", "LA", "P"):
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                rgba = img.convert("RGBA")
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            else:
+                rgb = img.convert("RGB")
+            rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+            return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        pass
+
+    if ext in {".tif", ".tiff"}:
+        return None
+    try:
+        raw = path.read_bytes()
+        if len(raw) <= 350 * 1024:
+            mime, _ = mimetypes.guess_type(str(path))
+            mime = mime or "image/png"
+            return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+    except OSError:
+        return None
+    return None
+
+
+# =============================================================================
+# 1. Directory Scanner
+# =============================================================================
+
+
+def scan_directory(root: Path) -> list[FileEntry]:
+    entries: list[FileEntry] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in SKIP_DIRS and not (d.startswith(".") and d != ".bak")
+        ]
+        cur_dir = Path(dirpath)
+        for fname in filenames:
+            abs_p = cur_dir / fname
+            if abs_p.is_symlink() and not is_path_within(abs_p, root):
+                continue
+            try:
+                st = abs_p.stat()
+            except OSError:
+                continue
+            rel = abs_p.relative_to(root).as_posix()
+            ext = abs_p.suffix.lower()
+            entries.append(
+                FileEntry(
+                    abs_path=abs_p,
+                    rel_path=rel,
+                    name=fname,
+                    stem=abs_p.stem,
+                    ext=ext,
+                    size=st.st_size,
+                    mtime=st.st_mtime,
+                    version=extract_version(abs_p.stem),
+                    family_key=compute_family_key(rel),
+                    is_noise=is_noise_path(rel),
+                    is_text=ext in TEXT_EXTS,
+                )
+            )
+    return entries
+
+
+# =============================================================================
+# 2. Optional Writing-Workflow Metadata Adapter
+# =============================================================================
+
+
+def parse_writing_metadata(root: Path) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "venue": None,
+        "anchor_en": None,
+        "anchor_zh": None,
+        "prev_en": None,
+        "prev_zh": None,
+        "figure_dir": None,
+        "companions": [],
+        "decisions": [],
+        "referenced_names": set(),
+    }
+
+    index_path = resolve_safe_in_root(root, "outputs/INDEX.md")
+    index_text = safe_read_text(index_path) if index_path and index_path.is_file() else None
+    if index_text:
+        for tick in re.findall(r"`([^`\n]+)`", index_text):
+            cleaned = tick.strip().replace("\\", "/")
+            if "/" in cleaned or "." in cleaned:
+                meta["referenced_names"].add(Path(cleaned.rstrip("/")).name.lower())
+
+        m_sec = re.search(r"##\s*主稿入口.*$", index_text, re.DOTALL)
+        if m_sec:
+            for line in m_sec.group(0).splitlines():
+                tick_matches = [
+                    (m.start(), m.group(1).strip().replace("\\", "/"))
+                    for m in re.finditer(r"`([^`\n]+)`", line)
+                ]
+                ticks = [t for _, t in tick_matches]
+                if not ticks:
+                    continue
+                low_line = line.lower()
+                m_prev_marker = re.search(r"(?:上版|上一版|对照)", line)
+                prev_marker_pos = m_prev_marker.start() if m_prev_marker else None
+                if "日常" in line or "唯一入口" in line or "主稿" in line:
+                    for pos, t in tick_matches:
+                        cand = resolve_safe_in_root(root, t)
+                        if cand and cand.is_file() and (cand.suffix.lower() in TEXT_EXTS or cand.suffix.lower() == ".docx"):
+                            txt = read_manuscript_text(root, cand) or ""
+                            real_lang, _ = detect_lang_and_count(txt, cand.name)
+                            slot = "anchor_zh" if real_lang == "zh" else "anchor_en"
+                            prev_slot = "prev_zh" if real_lang == "zh" else "prev_en"
+                            is_prev_ref = prev_marker_pos is not None and pos > prev_marker_pos
+                            if is_prev_ref:
+                                if meta[prev_slot] is None:
+                                    meta[prev_slot] = cand.relative_to(root).as_posix()
+                            elif meta[slot] is None:
+                                meta[slot] = cand.relative_to(root).as_posix()
+                elif "中文" in line and ("审阅" in line or "入口" in line):
+                    for pos, t in tick_matches:
+                        cand = resolve_safe_in_root(root, t)
+                        if cand and cand.is_file() and (cand.suffix.lower() in TEXT_EXTS or cand.suffix.lower() == ".docx"):
+                            is_prev_ref = prev_marker_pos is not None and pos > prev_marker_pos
+                            if is_prev_ref:
+                                if meta["prev_zh"] is None:
+                                    meta["prev_zh"] = cand.relative_to(root).as_posix()
+                            elif meta["anchor_zh"] is None:
+                                meta["anchor_zh"] = cand.relative_to(root).as_posix()
+                elif "图件" in line or "figure" in low_line:
+                    for t in ticks:
+                        cand = resolve_safe_in_root(root, t.rstrip("/"))
+                        if cand and cand.is_dir():
+                            meta["figure_dir"] = cand.relative_to(root).as_posix()
+                            break
+                elif "附件" in line or "supplementary" in low_line:
+                    for t in ticks:
+                        cand = resolve_safe_in_root(root, t)
+                        if cand and cand.is_file() and cand.suffix.lower() in {".md", ".docx", ".pdf"}:
+                            meta["companions"].append(("补充材料", cand.relative_to(root).as_posix()))
+                            break
+                elif "投稿包" in line or "submission" in low_line:
+                    for t in ticks:
+                        cand = resolve_safe_in_root(root, t.rstrip("/"))
+                        if cand and cand.is_file() and cand.suffix.lower() == ".zip":
+                            meta["companions"].append(("投稿包", cand.relative_to(root).as_posix()))
+                            break
+                elif "检阅版" in line or "word" in low_line or "pdf" in low_line:
+                    for t in ticks:
+                        cand = resolve_safe_in_root(root, t)
+                        if cand and cand.is_file() and cand.suffix.lower() in {".docx", ".pdf"}:
+                            role = "PDF" if cand.suffix.lower() == ".pdf" else "Word"
+                            meta["companions"].append((role, cand.relative_to(root).as_posix()))
+
+    handoff_path = resolve_safe_in_root(root, "MANUSCRIPT-SESSION-HANDOFF.md")
+    handoff_text = safe_read_text(handoff_path) if handoff_path and handoff_path.is_file() else None
+    task_path = resolve_safe_in_root(root, "TASK_MANAGER.md")
+    task_text = safe_read_text(task_path) if task_path and task_path.is_file() else None
+    venue_path = resolve_safe_in_root(root, "VENUE-PROFILE.md")
+    venue_text = safe_read_text(venue_path) if venue_path and venue_path.is_file() else None
+
+    for doc_text in (handoff_text, task_text, venue_text, index_text):
+        if not doc_text:
+            continue
+        if not meta["venue"]:
+            m_venue = re.search(
+                r"(?:目标期刊|Venue contract)\s*[：:]\s*\*{0,3}([^(*\n（;；]+?)\*{0,3}(?:\s*[（(]|;|$)",
+                doc_text,
+            )
+            if m_venue:
+                meta["venue"] = strip_md_inline(m_venue.group(1)).strip(" -–—")
+            else:
+                m_cn_j = re.search(r"《([^》\n]{2,28})》", doc_text[:1200])
+                if m_cn_j:
+                    meta["venue"] = f"《{m_cn_j.group(1)}》"
+        for tick in re.findall(r"`([^`\n]+)`", doc_text):
+            cleaned = tick.strip().replace("\\", "/")
+            if "/" in cleaned or "." in cleaned:
+                meta["referenced_names"].add(Path(cleaned.rstrip("/")).name.lower())
+
+    if not meta["figure_dir"]:
+        for rel_dir in ("03_图表/终版矢量图", "03_图表/当前图件"):
+            cand_dir = resolve_safe_in_root(root, rel_dir)
+            if cand_dir and cand_dir.is_dir():
+                meta["figure_dir"] = rel_dir
+                break
+
+    decisions_task: list[DecisionItem] = []
+    if task_text:
+        for line in task_text.splitlines():
+            m_chk = re.match(r"^\s*[-*]\s*\[\s*\]\s+(.+)$", line)
+            if m_chk:
+                body = strip_md_inline(m_chk.group(1))
+                if len(body) > 160:
+                    body = body[:158].rstrip(" ,;，；") + "…"
+                decisions_task.append(DecisionItem(title="", body=body))
+        if not decisions_task:
+            m_next = re.search(r"下一步\s*[：:]\s*(.+)", task_text)
+            if m_next:
+                for part in re.split(r"[①②③④⑤]", m_next.group(1)):
+                    cleaned = strip_md_inline(part).strip("；;。. ")
+                    if len(cleaned) >= 6:
+                        if len(cleaned) > 160:
+                            cleaned = cleaned[:158].rstrip(" ,;，；") + "…"
+                        decisions_task.append(DecisionItem(title="", body=cleaned))
+
+    decisions_handoff: list[DecisionItem] = []
+    if handoff_text:
+        m_open = re.search(
+            r"##\s*(?:Open decisions|待决)[^\n]*\n(.*?)(?=\n##\s|\Z)",
+            handoff_text,
+            re.DOTALL | re.IGNORECASE,
+        )
+        if m_open:
+            for line in m_open.group(1).splitlines():
+                m_item = re.match(r"^\s*(?:\d+\.|[-*]\s*(?:\[\s*\])?)\s+(.+)$", line)
+                if not m_item:
+                    continue
+                raw = m_item.group(1).strip()
+                m_bold = re.match(r"^\*\*([^*]+)\*\*\s*[：:]\s*(.+)$", raw)
+                if m_bold:
+                    title = strip_md_inline(m_bold.group(1))
+                    body = strip_md_inline(m_bold.group(2))
+                else:
+                    title, body = "", strip_md_inline(raw)
+                if len(body) > 160:
+                    body = body[:158].rstrip(" ,;，；") + "…"
+                decisions_handoff.append(DecisionItem(title=title, body=body))
+
+    if decisions_task and decisions_handoff:
+        t_mt = task_path.stat().st_mtime if task_path and task_path.is_file() else 0.0
+        h_mt = handoff_path.stat().st_mtime if handoff_path and handoff_path.is_file() else 0.0
+        decisions = decisions_task if t_mt >= h_mt else decisions_handoff
+    else:
+        decisions = decisions_task or decisions_handoff
+
+    meta["decisions"] = decisions[:5]
+    return meta
+
+
+# =============================================================================
+# 3. Dual-Track Manuscript Identification & Asset Classification
+# =============================================================================
+
+
+def score_manuscript_candidate(entry: FileEntry, text: str) -> float:
+    score = 0.0
+    rel_low = entry.rel_path.lower()
+    parent_low = Path(rel_low).parent.as_posix() + "/"
+    name_low = entry.name.lower()
+
+    if entry.is_noise or is_backup_name(entry.name):
+        return -1000.0
+    if any(h in parent_low for h in ("versions/", "peer_review/", "bakeoff/", "文献/", "reference/", "references/", "literature/", "投稿包/", "审阅与投稿包/", "output/")):
+        score -= 80.0
+    if any(h in name_low for h in NON_MANUSCRIPT_NAME_HINTS):
+        score -= 90.0
+    if any(h in name_low for h in MANUSCRIPT_POSITIVE_HINTS) or (entry.ext == ".tex" and entry.stem.lower().startswith("main")):
+        score += 45.0
+    if any(h in parent_low for h in ("01_主稿/", "manuscript/", "draft/", "drafts/", "paper/")):
+        score += 25.0
+    if entry.version is not None:
+        score += 18.0 + min(entry.version, 60) * 0.6
+
+    if entry.word_count >= 1500:
+        score += 35.0
+    elif entry.word_count >= 400:
+        score += 18.0
+    elif entry.word_count < 150:
+        score -= 40.0
+
+    if re.search(r"^#{1,2}\s+(?:Abstract|1\.\s*Introduction|摘要|引言)", text, re.MULTILINE | re.IGNORECASE):
+        score += 25.0
+    elif entry.ext == ".tex" and re.search(r"\\(?:documentclass|begin\{abstract\}|section\*?\{|input\{|include\{)", text):
+        score += 30.0
+    return score
+
+
+def pick_manuscripts(
+    root: Path,
+    entries: list[FileEntry],
+    meta: dict[str, Any],
+    manuscript_override: str | None = None,
+    baseline_override: str | None = None,
+) -> tuple[dict[str, FileEntry], dict[str, FileEntry], dict[str, list[FileEntry]], dict[str, Any]]:
+    by_rel = {e.rel_path: e for e in entries}
+    scored: dict[str, list[tuple[float, FileEntry]]] = {"en": [], "zh": []}
+    words = WordIndex()
+    pins = []
+    for raw in (manuscript_override, meta.get("anchor_en"), meta.get("anchor_zh"),
+                baseline_override, meta.get("prev_en"), meta.get("prev_zh")):
+        path = resolve_safe_in_root(root, raw) if raw else None
+        if path:
+            pins.append(path.relative_to(root).as_posix())
+
+    for e in entries:
+        word = e.ext == ".docx"
+        if not e.is_text and not word:
+            continue
+        if word:
+            words.counts["docx"] += 1
+        if e.rel_path not in pins and (e.is_noise or e.name.startswith("~$") or is_auxiliary(e.rel_path)):
+            if word:
+                words.counts["excluded_role"] += 1
+            continue
+        txt = read_manuscript_text(root, e.abs_path)
+        if not txt:
+            if word:
+                words.unreadable.append(e.rel_path)
+            continue
+        lang, wc = detect_lang_and_count(txt, e.name)
+        e.lang = lang
+        e.word_count = wc
+        sc = score_manuscript_candidate(e, txt)
+        if word:
+            words.add(e, txt, sc, e.rel_path in pins)
+        elif sc > 0:
+            scored[lang].append((sc, e))
+    for score, candidate in words.group(pins):
+        scored[candidate.lang].append((score, candidate))
+
+    active: dict[str, FileEntry] = {}
+    debug_scores: dict[str, Any] = {}
+    override_lang: str | None = None
+
+    if manuscript_override:
+        cand_path = resolve_safe_in_root(root, manuscript_override)
+        if cand_path and cand_path.is_file():
+            rel_ov = cand_path.relative_to(root).as_posix()
+            ov_entry = by_rel.get(rel_ov)
+            if ov_entry is not None:
+                txt = read_manuscript_text(root, ov_entry.abs_path) or ""
+                ov_entry.lang, ov_entry.word_count = detect_lang_and_count(txt, ov_entry.name)
+                override_lang = ov_entry.lang
+                active[ov_entry.lang] = ov_entry
+                debug_scores[ov_entry.lang] = {"source": "cli-override", "rel": ov_entry.rel_path}
+
+    for lang, key in (("en", "anchor_en"), ("zh", "anchor_zh")):
+        if lang in active:
+            continue
+        anchored_rel = meta.get(key)
+        if anchored_rel and anchored_rel in by_rel:
+            e = by_rel[anchored_rel]
+            if e.lang is None:
+                txt = read_manuscript_text(root, e.abs_path) or ""
+                e.lang, e.word_count = detect_lang_and_count(txt, e.name)
+            active[lang] = e
+            debug_scores[lang] = {"source": "index", "rel": e.rel_path}
+            continue
+
+        cands = scored[lang]
+        if cands:
+            cands.sort(key=lambda item: (item[0], item[1].version or -1, item[1].mtime), reverse=True)
+            best_score, best_entry = cands[0]
+            if best_score >= 25.0:
+                active[lang] = best_entry
+                debug_scores[lang] = {"source": "heuristic", "rel": best_entry.rel_path, "score": round(best_score, 1)}
+
+    unpaired = words.unpaired(active)
+    if unpaired and debug_scores[unpaired]["source"] == "heuristic":
+        del active[unpaired], debug_scores[unpaired]
+    prev_by_lang: dict[str, FileEntry] = {}
+    older_by_lang: dict[str, list[FileEntry]] = {}
+
+    baseline_entry: FileEntry | None = None
+    baseline_lang: str | None = None
+    if baseline_override:
+        b_path = resolve_safe_in_root(root, baseline_override)
+        if b_path and b_path.is_file():
+            b_rel = b_path.relative_to(root).as_posix()
+            baseline_entry = by_rel.get(b_rel)
+            if baseline_entry is not None:
+                if baseline_entry.lang is None:
+                    b_txt = read_manuscript_text(root, baseline_entry.abs_path) or ""
+                    baseline_entry.lang, _ = detect_lang_and_count(b_txt, baseline_entry.name)
+                baseline_lang = baseline_entry.lang
+
+    for lang, curr in active.items():
+        idx_prev_rel = meta.get(f"prev_{lang}")
+        curr_family_name = Path(curr.family_key).name
+        same_dir_siblings = [
+            e
+            for e in entries
+            if e.is_text
+            and e.ext == curr.ext
+            and e.rel_path != curr.rel_path
+            and e.family_key == curr.family_key
+            and not is_backup_name(e.name)
+        ]
+        # Cross-directory fallback (e.g. drafts/paper_v2.md <-> versions/paper_v1.md)
+        cross_dir_siblings = [
+            e
+            for e in entries
+            if e.is_text
+            and e.ext == curr.ext
+            and e.rel_path != curr.rel_path
+            and e.family_key != curr.family_key
+            and Path(e.family_key).name == curr_family_name
+            and not is_backup_name(e.name)
+        ]
+        siblings = same_dir_siblings + cross_dir_siblings
+
+        earlier: list[FileEntry] = []
+        for s in siblings:
+            if curr.version is not None and s.version is not None:
+                if s.version < curr.version:
+                    earlier.append(s)
+            elif s.mtime < curr.mtime:
+                earlier.append(s)
+        earlier.sort(key=lambda e: (e.version if e.version is not None else -1, e.mtime), reverse=True)
+        if curr.ext == ".docx":
+            earlier = words.versions(lang, curr, debug_scores[lang]["source"])
+            if baseline_entry and baseline_entry.rel_path in words.docs:
+                # If a pinned baseline is an alias, prefer its exact path.
+                digest = words.docs[baseline_entry.rel_path].sha
+                earlier = [e for e in earlier if words.docs[e.rel_path].sha != digest]
+
+        chosen_prev: FileEntry | None = None
+        if (
+            baseline_entry is not None
+            and baseline_entry.rel_path != curr.rel_path
+            and (
+                (override_lang is not None and lang == override_lang)
+                or (override_lang is None and (baseline_lang is None or lang == baseline_lang))
+            )
+        ):
+            chosen_prev = baseline_entry
+        elif idx_prev_rel and idx_prev_rel in by_rel and idx_prev_rel != curr.rel_path:
+            chosen_prev = by_rel[idx_prev_rel]
+        elif earlier:
+            chosen_prev = earlier[0]
+
+        if chosen_prev:
+            prev_by_lang[lang] = chosen_prev
+            older_by_lang[lang] = [s for s in earlier if s.rel_path != chosen_prev.rel_path]
+        else:
+            older_by_lang[lang] = []
+
+    meta["word_index"] = words.summary()
+    return active, prev_by_lang, older_by_lang, debug_scores
+
+
+def collect_companions(
+    root: Path,
+    entries: list[FileEntry],
+    active: dict[str, FileEntry],
+    meta: dict[str, Any],
+) -> list[CompanionItem]:
+    by_rel = {e.rel_path: e for e in entries}
+    seen_rels: set[str] = {e.rel_path for e in active.values()}
+    items: list[CompanionItem] = []
+
+    def add_rel(role: str, rel: str) -> None:
+        if rel in seen_rels or rel not in by_rel:
+            return
+        e = by_rel[rel]
+        seen_rels.add(rel)
+        items.append(CompanionItem(role=role, name=e.name, rel_path=e.rel_path, abs_path=e.abs_path, size=e.size))
+
+    for role, rel in meta.get("companions", []):
+        add_rel(role, rel)
+
+    if not any(i.role == "Word" for i in items) and not any(e.ext == ".docx" for e in active.values()):
+        docx_cands = [
+            e
+            for e in entries
+            if e.ext == ".docx"
+            and not e.is_noise
+            and not is_backup_name(e.name)
+            and "template" not in e.name.lower()
+            and "supplementary" not in e.name.lower()
+            and "versions/" not in e.rel_path.lower()
+            and "投稿包" not in e.rel_path
+        ]
+        if docx_cands:
+            docx_cands.sort(key=lambda e: (e.version or -1, e.mtime), reverse=True)
+            add_rel("Word", docx_cands[0].rel_path)
+
+    if not any(i.role == "补充材料" for i in items):
+        other_roots = {Path(a["rel"]).parts[0] for a in meta.get("word_index", {}).get("alternatives", [])
+                       if "/" in a["rel"]} - {Path(e.rel_path).parts[0] for e in active.values()}
+        sm_cands = [
+            e
+            for e in entries
+            if "supplementary" in e.name.lower()
+            and Path(e.rel_path).parts[0] not in other_roots
+            and e.ext in {".md", ".docx", ".pdf"}
+            and "versions/" not in e.rel_path.lower()
+            and "投稿包" not in e.rel_path
+        ]
+        if sm_cands:
+            sm_cands.sort(key=lambda e: (e.version or -1, e.ext == ".md", e.mtime), reverse=True)
+            add_rel("补充材料", sm_cands[0].rel_path)
+
+    return items[:6]
+
+
+def parse_figure_label(name: str) -> tuple[str, tuple[int, int, str]] | None:
+    low = name.lower()
+    if "graphical_abstract" in low or "graphical-abstract" in low or low.startswith("ga_") or low.startswith("toc_"):
+        return "GA", (2, 0, low)
+    m = FIGURE_ID_RE.search(name)
+    if not m:
+        return None
+    raw = (m.group(1) or m.group(2) or "").strip()
+    m_parts = re.match(r"^([sS]?)(\d{1,3})([a-zA-Z]?)$", raw)
+    if not m_parts:
+        return None
+    is_supp = bool(m_parts.group(1))
+    num = int(m_parts.group(2))
+    panel = m_parts.group(3).lower()
+    if is_supp:
+        return f"Fig. S{num}{panel}", (1, num, panel or "")
+    return f"Fig. {num}{panel}", (0, num, panel or "")
+
+
+def _path_has_excluded_fig_dir(rel_path: str) -> bool:
+    """Check directory segments only (never substrings inside filenames like Fig01_Temperature.png or Fig02_Gold.png)."""
+    dir_parts = [part.lower() for part in Path(rel_path).parts[:-1]]
+    token_hints = {h for h in FIGURE_EXCLUDE_DIR_HINTS if "_" not in h and h.isascii()}
+    substr_hints = [h for h in FIGURE_EXCLUDE_DIR_HINTS if "_" in h or not h.isascii()]
+    for dp in dir_parts:
+        if dp in FIGURE_EXCLUDE_DIR_HINTS or "投稿包" in dp:
+            return True
+        if any(sh in dp for sh in substr_hints):
+            return True
+        tokens = set(re.split(r"[^a-z0-9\u4e00-\u9fff]+", dp))
+        if tokens & token_hints:
+            return True
+    return False
+
+
+def _extract_cited_figure_refs(active_texts: list[str]) -> tuple[set[int], set[int], set[str]]:
+    """Extract cited main numbers, supplementary numbers, and explicit subpanel labels (e.g. Fig. 3b)."""
+    cited_nums: set[int] = set()
+    cited_supp: set[int] = set()
+    cited_panels: set[str] = set()
+    main_group_re = re.compile(
+        r"(?:\b(?:Figs?|Figures?)\.?\s*(?!S)(\d{1,3}(?:[a-z](?=\b|[\s,.;:）)]|$))?(?:\s*(?:[–\-]|,|、|and|&|和)\s*\d{1,3}(?:[a-z](?=\b|[\s,.;:）)]|$))?)*)"
+        r"|(?<!附)图\s*(?!S)(\d{1,3}(?:[a-z](?=\b|[\s,.;:）)]|$))?(?:\s*(?:[–\-]|,|、|和)\s*\d{1,3}(?:[a-z](?=\b|[\s,.;:）)]|$))?)*))",
+        re.IGNORECASE,
+    )
+    supp_group_re = re.compile(
+        r"(?:\b(?:Figs?|Figures?)\.?\s*S(\d{1,3}(?:[a-z](?=\b|[\s,.;:）)]|$))?(?:\s*(?:[–\-]|,|、|and|&|和)\s*S?\d{1,3}(?:[a-z](?=\b|[\s,.;:）)]|$))?)*)"
+        r"|附图\s*S?(\d{1,3}(?:[a-z](?=\b|[\s,.;:）)]|$))?(?:\s*(?:[–\-]|,|、|和)\s*S?\d{1,3}(?:[a-z](?=\b|[\s,.;:）)]|$))?)*))",
+        re.IGNORECASE,
+    )
+
+    def _expand_num_list(expr: str, dest: set[int], is_supp: bool) -> None:
+        cleaned = re.sub(r"\bS", "", expr, flags=re.IGNORECASE)
+        for token in re.split(r"[,、&]|\band\b|和", cleaned, flags=re.IGNORECASE):
+            tok = token.strip()
+            if not tok:
+                continue
+            m_rng = re.match(r"^(\d{1,3})\s*[–\-]\s*(\d{1,3})$", tok)
+            if m_rng:
+                a, b = int(m_rng.group(1)), int(m_rng.group(2))
+                for n in range(a, min(b, a + 20) + 1):
+                    dest.add(n)
+            else:
+                m_one = re.match(r"^(\d{1,3})([a-zA-Z]?)$", tok)
+                if m_one:
+                    num = int(m_one.group(1))
+                    panel = m_one.group(2).lower()
+                    dest.add(num)
+                    if panel:
+                        cited_panels.add(f"Fig. {'S' if is_supp else ''}{num}{panel}")
+
+    for txt in active_texts:
+        for m in main_group_re.finditer(txt):
+            _expand_num_list(m.group(1) or m.group(2) or "", cited_nums, is_supp=False)
+        for m in supp_group_re.finditer(txt):
+            _expand_num_list(m.group(1) or m.group(2) or "", cited_supp, is_supp=True)
+    return cited_nums, cited_supp, cited_panels
+
+
+def embedded_word_figures(entry: FileEntry) -> list[FigureItem]:
+    """Only trust unique, adjacent image/caption pairs with an internal JPEG/PNG target."""
+    items: dict[str, FigureItem] = {}
+    ambiguous = set()
+    ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+          "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
+    budget = 24 * 1024 * 1024
+    if entry.size > 15 * 1024 * 1024:
+        return []
+    try:
+        with zipfile.ZipFile(entry.abs_path) as z:
+            def xml(name: str, limit: int) -> ET.Element:
+                info = z.getinfo(name)
+                if info.file_size > limit:
+                    raise ValueError("oversized XML")
+                data = z.read(info)
+                if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+                    raise ValueError("unsupported XML")
+                return ET.fromstring(data)
+
+            rels = {r.get("Id"): r.get("Target", "") for r in xml("word/_rels/document.xml.rels", 512 * 1024)
+                    if r.get("Id") and r.get("Type", "").endswith("/image")
+                    and r.get("TargetMode", "Internal") == "Internal"}
+            body = xml("word/document.xml", 5 * 1024 * 1024).find("w:body", ns)
+            if body is None:
+                return []
+            for image, caption in zip(body, list(body)[1:]):
+                pics = image.findall(".//a:blip", ns)
+                if len(pics) != 1 or caption.tag != f"{{{ns['w']}}}p":
+                    continue
+                title = _extract_docx_para_text(caption, ns)
+                m = re.match(r"^(?:图|fig(?:ure)?\.?)\s*([sS]?\d{1,3})(?=\s|[.:：。])", title, re.I)
+                if not m:
+                    continue
+                parsed = parse_figure_label("Fig " + m[1])
+                if not parsed:
+                    continue
+                label, key = parsed
+                if label in items:
+                    ambiguous.add(label)
+                    continue
+                target = rels.get(pics[0].get(rid), "")
+                if not re.fullmatch(r"media/[^/\\]+[.](?:jpe?g|png)", target, re.I):
+                    continue
+                member = "word/" + target
+                if member not in z.NameToInfo:
+                    continue
+                info = z.getinfo(member)
+                if info.file_size > min(MAX_PREVIEW_IMAGE_BYTES, budget):
+                    continue
+                budget -= info.file_size
+                raw = z.read(info)
+                if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                    mime = "png"
+                elif raw.startswith(b"\xff\xd8\xff"):
+                    mime = "jpeg"
+                else:
+                    continue
+                uri = f"data:image/{mime};base64," + base64.b64encode(raw).decode("ascii")
+                items[label] = FigureItem(label, key, entry.rel_path + "!/" + member, entry.abs_path,
+                                          len(raw), entry.mtime, True, "Word · " + mime.upper(),
+                                          uri, uri, embedded=True)
+    except (KeyError, ValueError, OSError, RuntimeError, zipfile.BadZipFile, ET.ParseError):
+        return []
+    return [f for label, f in items.items() if label not in ambiguous]
+
+
+def collect_figures(
+    root: Path,
+    entries: list[FileEntry],
+    meta: dict[str, Any],
+    active_texts: list[str],
+    skip_image_embed: bool = False,
+    strict_fig_dir: bool = False,
+    embedded: list[FigureItem] | None = None,
+) -> tuple[list[FigureItem], dict[str, Any]]:
+    fig_dir = meta.get("figure_dir")
+    cands: list[FileEntry] = []
+    explicit_dir_used = False
+
+    if fig_dir:
+        prefix = fig_dir.rstrip("/") + "/"
+        for e in entries:
+            if e.ext in IMAGE_EXTS and e.rel_path.startswith(prefix):
+                rel_after = e.rel_path[len(prefix) :]
+                if _path_has_excluded_fig_dir(rel_after):
+                    continue
+                cands.append(e)
+        explicit_dir_used = bool(cands) or strict_fig_dir
+
+    if not cands and not strict_fig_dir and not embedded:
+        for e in entries:
+            if e.ext not in IMAGE_EXTS:
+                continue
+            if _path_has_excluded_fig_dir(e.rel_path):
+                continue
+            if parse_figure_label(e.name) is not None:
+                cands.append(e)
+
+    cited_nums, cited_supp, cited_panels = _extract_cited_figure_refs(active_texts)
+
+    best_by_label: dict[str, tuple[tuple[int, float, int], FigureItem]] = {}
+    found_main_nums: set[int] = set()
+    found_supp_nums: set[int] = set()
+    found_labels: set[str] = set()
+    found_panel_bases: set[str] = set()
+    for e in cands:
+        parsed = parse_figure_label(e.name)
+        if parsed:
+            label, sort_key = parsed
+            found_labels.add(label)
+            if sort_key[2]:
+                found_panel_bases.add(f"Fig. {'S' if sort_key[0] == 1 else ''}{sort_key[1]}")
+            if sort_key[0] == 0:
+                found_main_nums.add(sort_key[1])
+            elif sort_key[0] == 1:
+                found_supp_nums.add(sort_key[1])
+            if cited_nums and sort_key[0] == 0 and sort_key[1] not in cited_nums:
+                continue
+            if cited_supp and sort_key[0] == 1 and sort_key[1] not in cited_supp:
+                continue
+        elif explicit_dir_used:
+            # Preserve unnumbered figures inside explicit figure directory (e.g. workflow.png)
+            label = e.stem[:28]
+            sort_key = (3, 0, e.name.lower())
+        else:
+            continue
+
+        is_browser_renderable = e.ext != ".pdf"
+        prio = (IMAGE_PRIORITY.get(e.ext, 0), e.mtime, -e.size)
+        item = FigureItem(
+            label=label,
+            sort_key=sort_key,
+            rel_path=e.rel_path,
+            abs_path=e.abs_path,
+            size=e.size,
+            mtime=e.mtime,
+            previewable=(is_browser_renderable and e.size <= MAX_PREVIEW_IMAGE_BYTES),
+            format_tag=e.ext.lstrip(".").upper(),
+        )
+        if label not in best_by_label or prio > best_by_label[label][0]:
+            best_by_label[label] = (prio, item)
+
+    result = [v[1] for v in best_by_label.values()]
+    for item in embedded or []:
+        found_labels.add(item.label)
+        (found_supp_nums if item.sort_key[0] else found_main_nums).add(item.sort_key[1])
+        result.append(item)
+    result.sort(key=lambda x: x.sort_key)
+    for item in result:
+        if item.embedded:
+            continue
+        # Always discover _history snapshots even when current figure exceeds preview size limit
+        item.versions = collect_figure_versions(root, item, skip_image_embed=skip_image_embed)
+        if not item.previewable:
+            continue
+        if skip_image_embed:
+            if item.abs_path.suffix.lower() in {".tif", ".tiff"}:
+                try:
+                    import PIL.Image  # noqa: F401
+                except Exception:
+                    item.previewable = False
+            continue
+        thumb_uri = encode_image_data_uri(item.abs_path, max_dim=320, quality=76)
+        full_uri = encode_image_data_uri(item.abs_path, max_dim=1180, quality=80)
+        if thumb_uri or full_uri:
+            item.thumb_src = thumb_uri or full_uri or ""
+            item.full_src = full_uri or thumb_uri or ""
+        elif item.abs_path.suffix.lower() not in {".tif", ".tiff", ".pdf"}:
+            file_uri = item.abs_path.as_uri()
+            item.thumb_src = file_uri
+            item.full_src = file_uri
+        else:
+            item.previewable = False
+
+    missing_figs = [f"Fig. {n}" for n in sorted(cited_nums - found_main_nums)] + [
+        f"Fig. S{n}" for n in sorted(cited_supp - found_supp_nums)
+    ]
+    # Flag missing subpanels only when that figure is organized as separate panel files (e.g. Fig. 3a exists, Fig. 3b missing)
+    for plbl in sorted(cited_panels):
+        base_lbl = re.sub(r"[a-z]$", "", plbl)
+        if base_lbl in found_panel_bases and plbl not in found_labels and base_lbl not in found_labels:
+            missing_figs.append(plbl)
+    unreferenced_figs = (
+        [f"Fig. {n}" for n in sorted(found_main_nums - cited_nums)] if cited_nums else []
+    ) + (
+        [f"Fig. S{n}" for n in sorted(found_supp_nums - cited_supp)] if cited_supp else []
+    )
+    diagnostics = {
+        "missing_figures": missing_figs,
+        "unreferenced_figures": unreferenced_figs,
+    }
+    return result, diagnostics
+
+
+def _format_figure_version_label(path: Path) -> str:
+    stem = path.stem
+    m = re.match(r"^(v\d{1,3})[_-](\d{4})(\d{2})(\d{2})(?:[_-](\d{2})(\d{2}))?", stem, re.IGNORECASE)
+    if m:
+        ver, yy, mm, dd = m.group(1), m.group(2), m.group(3), m.group(4)
+        return f"{ver} · {yy}-{mm}-{dd}"
+    m2 = re.match(r"^(\d{4})(\d{2})(\d{2})[_-](\d{2})(\d{2})", stem)
+    if m2:
+        return f"{m2.group(1)}-{m2.group(2)}-{m2.group(3)} {m2.group(4)}:{m2.group(5)}"
+    return stem
+
+
+def collect_figure_versions(
+    root: Path,
+    item: FigureItem,
+    max_versions: int = 6,
+    skip_image_embed: bool = False,
+) -> list[FigureVersion]:
+    hist_dir = item.abs_path.parent / "_history" / item.abs_path.stem
+    if not hist_dir.is_dir() or not is_path_within(hist_dir, root):
+        return []
+    snaps = [
+        p for p in hist_dir.iterdir()
+        if p.is_file()
+        and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+        and is_path_within(p, root)
+    ]
+    snaps.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+    versions: list[FigureVersion] = []
+    for idx, spath in enumerate(snaps[:max_versions]):
+        st = spath.stat()
+        previewable = st.st_size <= MAX_PREVIEW_IMAGE_BYTES
+        if skip_image_embed:
+            thumb_src = "lazy" if previewable else ""
+            full_src = "lazy" if previewable else ""
+        else:
+            thumb_uri = encode_image_data_uri(spath, max_dim=280, quality=74) if previewable else None
+            full_uri = encode_image_data_uri(spath, max_dim=1180, quality=80) if previewable else None
+            file_uri = spath.as_uri()
+            thumb_src = (thumb_uri or file_uri) if previewable else ""
+            full_src = (full_uri or file_uri) if previewable else ""
+        versions.append(
+            FigureVersion(
+                id=f"hist-{idx}-{spath.stem}",
+                label=_format_figure_version_label(spath),
+                date=format_mtime(st.st_mtime),
+                size=format_size(st.st_size),
+                rel_path=spath.relative_to(root).as_posix(),
+                abs_path=spath,
+                thumb_src=thumb_src,
+                full_src=full_src,
+            )
+        )
+    return versions
+
+
+# =============================================================================
+# 4. Read-Only Git Inspection & Full-Document 3-Level Diff Engine
+# =============================================================================
+
+
+def run_git_readonly(root: Path, args: list[str]) -> str | None:
+    if not (root / ".git").exists():
+        return None
+    cmd = ["git", "--no-optional-locks", "-C", str(root), "-c", "core.quotepath=false"] + args
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def inspect_git_status(root: Path) -> tuple[bool, list[tuple[str, str]]]:
+    out = run_git_readonly(root, ["status", "--porcelain", "-uall"])
+    if out is None:
+        return False, []
+    changes: list[tuple[str, str]] = []
+    for line in out.splitlines():
+        if len(line) < 4:
+            continue
+        code = line[:2].strip() or "M"
+        path_part = line[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        path_part = path_part.strip('"').replace("\\", "/")
+        changes.append((code, path_part))
+    return True, changes
+
+
+LIST_ITEM_START_RE = re.compile(r"^(?:[-*+]\s+|\d{1,3}[.)]\s+|\[\d{1,3}\]\s+)")
+REF_AUTHOR_START_RE = re.compile(r"^[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'\- ]{1,32},\s+[A-Z]")
+
+
+def split_into_sections(text: str) -> list[tuple[str, list[str]]]:
+    lines = text.splitlines()
+    sections: list[tuple[str, list[str]]] = []
+    curr_heading = "题头"
+    has_explicit_heading = False
+    buf: list[str] = []
+    seen_en_abstract = False
+    seen_zh_abstract = False
+    in_fence = False
+    has_cjk_doc = bool(CJK_RE.search(text[:2400]))
+
+    def flush_para(paras: list[str]) -> None:
+        if not buf:
+            return
+        para = "\n".join(buf).strip()
+        buf.clear()
+        if para:
+            paras.append(para)
+
+    curr_paras: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped == "$$":
+            in_fence = not in_fence
+            buf.append(line.rstrip())
+            continue
+
+        if in_fence:
+            buf.append(line.rstrip())
+            continue
+
+        # Skip standalone HTML comment lines and horizontal rules
+        if re.match(r"^<!--.*-->$", stripped):
+            continue
+        if re.match(r"^\\begin\{abstract\}$", stripped, re.IGNORECASE):
+            flush_para(curr_paras)
+            if curr_paras or has_explicit_heading:
+                sections.append((curr_heading, curr_paras))
+            curr_heading = "Abstract"
+            has_explicit_heading = True
+            curr_paras = []
+            continue
+        if re.match(r"^\\end\{abstract\}$", stripped, re.IGNORECASE):
+            flush_para(curr_paras)
+            continue
+        if re.match(r"^[-*_]{3,}$", stripped):
+            flush_para(curr_paras)
+            # Chinese journals often transition from English Abstract block to untitled Intro after `---`
+            if seen_en_abstract and curr_paras:
+                sections.append((curr_heading, curr_paras))
+                curr_heading = "引言"
+                has_explicit_heading = True
+                curr_paras = []
+                seen_en_abstract = False
+            continue
+
+        m_h = HEADING_RE.match(line) or TEX_SECTION_RE.match(line)
+        if m_h:
+            flush_para(curr_paras)
+            if curr_paras or has_explicit_heading:
+                sections.append((curr_heading, curr_paras))
+            raw_h = strip_md_inline(m_h.group(2) if HEADING_RE.match(line) else m_h.group(1))
+            # Only relabel second H1 as "英文摘要" in Chinese-journal manuscripts after Chinese abstract
+            if has_cjk_doc and seen_zh_abstract and not seen_en_abstract and sections and line.startswith("# ") and not CJK_RE.search(raw_h):
+                curr_heading = "英文摘要"
+                seen_en_abstract = True
+            else:
+                curr_heading = raw_h
+                if "摘要" in raw_h:
+                    seen_zh_abstract = True
+            has_explicit_heading = True
+            curr_paras = []
+            continue
+
+        # Chinese journal inline "摘 要：" without ## heading
+        if re.match(r"^摘\s*要\s*[：:]", stripped) and curr_heading != "摘要":
+            flush_para(curr_paras)
+            if curr_paras or has_explicit_heading:
+                sections.append((curr_heading, curr_paras))
+            curr_heading = "摘要"
+            has_explicit_heading = True
+            seen_zh_abstract = True
+            curr_paras = []
+            buf.append(line.rstrip())
+            continue
+
+        if re.match(r"^Abstract\s*:", stripped, re.IGNORECASE):
+            seen_en_abstract = True
+
+        if not stripped:
+            flush_para(curr_paras)
+        else:
+            if buf and not stripped.startswith("|"):
+                h_low = curr_heading.lower()
+                is_ref_sec = ("reference" in h_low) or ("参考文献" in curr_heading)
+                if LIST_ITEM_START_RE.match(stripped) or (is_ref_sec and REF_AUTHOR_START_RE.match(stripped)):
+                    flush_para(curr_paras)
+            buf.append(line.rstrip())
+
+    flush_para(curr_paras)
+    if curr_paras or has_explicit_heading:
+        sections.append((curr_heading, curr_paras))
+    return sections
+
+
+def count_meaningful_tokens(tokens: list[str]) -> int:
+    return sum(1 for t in tokens if t.strip())
+
+
+def _diff_tokens(text: str, *, table_cell: bool = False) -> list[str]:
+    """Keep inline formulae and explicit scripts intact in word or character diffs."""
+    def prose_tokens(part: str) -> list[str]:
+        return list(part) if table_cell else TOKEN_RE.findall(clean_md_source(part))
+
+    tokens = []
+    start = 0
+    for match in INLINE_SCIENTIFIC_RE.finditer(text):
+        tokens.extend(prose_tokens(text[start:match.start()]))
+        tokens.append(match[0])
+        start = match.end()
+    tokens.extend(prose_tokens(text[start:]))
+    return tokens
+
+
+def _render_diff_tokens(tokens: list[str], *, prose_markup: bool = False) -> str:
+    def render_prose(part: list[str]) -> str:
+        escaped = html.escape("".join(part).replace(r"\$", "$"))
+        return apply_chemical_styling(render_inline_md(escaped)) if prose_markup else escaped
+
+    parts = []
+    start = 0
+    for index, token in enumerate(tokens):
+        if INLINE_SCIENTIFIC_RE.fullmatch(token):
+            parts.append(render_prose(tokens[start:index]))
+            parts.append(render_inline_scientific(token))
+            start = index + 1
+    parts.append(render_prose(tokens[start:]))
+    return "".join(parts)
+
+
+def _table_diff(old: str, new: str, before: str, after: str) -> DiffParagraph | None:
+    left, right = table_cells(old), table_cells(new)
+    # Do not assume coordinate identity after column, header, or row-key changes.
+    if len(left) != len(right) or left[:2] != right[:2]:
+        return None
+    changed = {}
+    measurements: list[dict[str, str | int]] = []
+    added = deleted = 0
+    for row, (a, b) in enumerate(zip(left[2:], right[2:])):
+        if not a or len(a) != len(b) or a[0] != b[0]:
+            return None
+        for col, (x, y) in enumerate(zip(a, b)):
+            if x == y:
+                continue
+            if len(x) + len(y) > 2000:
+                return None
+            x_tokens, y_tokens = _diff_tokens(x, table_cell=True), _diff_tokens(y, table_cell=True)
+            parts = []
+            for tag, i, j, k, l in difflib.SequenceMatcher(None, x_tokens, y_tokens, autojunk=False).get_opcodes():
+                if tag == "equal":
+                    parts.append(_render_diff_tokens(y_tokens[k:l]))
+                    continue
+                if i != j:
+                    parts.append(f'<del class="d">{_render_diff_tokens(x_tokens[i:j])}</del>')
+                    deleted += count_meaningful_tokens(_diff_tokens("".join(x_tokens[i:j])))
+                if k != l:
+                    parts.append(f'<ins class="i">{_render_diff_tokens(y_tokens[k:l])}</ins>')
+                    added += count_meaningful_tokens(_diff_tokens("".join(y_tokens[k:l])))
+            changed[row, col] = "".join(parts)
+            if len(measurements) < 20:
+                measurements.extend(
+                    {**change, "row": row, "col": col}
+                    for change in find_measurement_changes(x, y)[:20 - len(measurements)]
+                )
+    return DiffParagraph(kind="replace", html_content=render_markdown_table(new, changed),
+                         clean_html=after, before_html=before, plain_text=strip_md_inline(new),
+                         added_units=added, deleted_units=deleted, block_kind="table",
+                         measurement_changes=measurements)
+
+
+def diff_paragraph_pair(old_para: str, new_para: str) -> list[DiffParagraph]:
+    old_bkind, old_clean = render_rich_block(old_para)
+    new_bkind, new_clean = render_rich_block(new_para)
+
+    if old_bkind == new_bkind == "table" and old_para.lstrip().startswith("|") and new_para.lstrip().startswith("|"):
+        granular = _table_diff(old_para, new_para, old_clean, new_clean)
+        if granular:
+            return [granular]
+
+    # For display equations or tables, render publication HTML cleanly instead of raw LaTeX/pipe char-diff
+    if old_bkind in ("math", "table") or new_bkind in ("math", "table"):
+        return [
+            DiffParagraph(
+                kind="replace",
+                html_content=new_clean,
+                clean_html=new_clean,
+                before_html=old_clean,
+                plain_text=strip_md_inline(new_para),
+                added_units=count_meaningful_tokens(TOKEN_RE.findall(new_para)),
+                deleted_units=count_meaningful_tokens(TOKEN_RE.findall(old_para)),
+                block_kind=new_bkind,
+            )
+        ]
+
+    old_tokens = _diff_tokens(old_para)
+    new_tokens = _diff_tokens(new_para)
+
+    if (
+        len(old_tokens) + len(new_tokens) > MAX_DIFF_PARAGRAPH_TOKENS
+        or difflib.SequenceMatcher(None, old_tokens, new_tokens, autojunk=False).quick_ratio()
+        < DIFF_WORD_RATIO_THRESHOLD
+    ):
+        return [
+            DiffParagraph(
+                kind="delete",
+                html_content=old_clean,
+                clean_html="",
+                before_html=old_clean,
+                plain_text=strip_md_inline(old_para),
+                added_units=0,
+                deleted_units=count_meaningful_tokens(old_tokens),
+                block_kind=old_bkind,
+            ),
+            DiffParagraph(
+                kind="insert",
+                html_content=new_clean,
+                clean_html=new_clean,
+                before_html="",
+                plain_text=strip_md_inline(new_para),
+                added_units=count_meaningful_tokens(new_tokens),
+                deleted_units=0,
+                block_kind=new_bkind,
+            ),
+        ]
+
+    matcher = difflib.SequenceMatcher(None, old_tokens, new_tokens, autojunk=False)
+    chunks: list[str] = []
+    added = 0
+    deleted = 0
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            chunks.append(_render_diff_tokens(new_tokens[j1:j2], prose_markup=True))
+        elif tag == "delete":
+            seg = "".join(old_tokens[i1:i2])
+            deleted += count_meaningful_tokens(old_tokens[i1:i2])
+            if seg.strip():
+                chunks.append(f'<del class="d">{_render_diff_tokens(old_tokens[i1:i2])}</del>')
+            else:
+                chunks.append(html.escape(seg))
+        elif tag == "insert":
+            seg = "".join(new_tokens[j1:j2])
+            added += count_meaningful_tokens(new_tokens[j1:j2])
+            if seg.strip():
+                chunks.append(f'<ins class="i">{_render_diff_tokens(new_tokens[j1:j2])}</ins>')
+            else:
+                chunks.append(html.escape(seg))
+        elif tag == "replace":
+            old_seg = "".join(old_tokens[i1:i2])
+            new_seg = "".join(new_tokens[j1:j2])
+            deleted += count_meaningful_tokens(old_tokens[i1:i2])
+            added += count_meaningful_tokens(new_tokens[j1:j2])
+            if old_seg.strip():
+                chunks.append(f'<del class="d">{_render_diff_tokens(old_tokens[i1:i2])}</del>')
+            if new_seg.strip():
+                chunks.append(f'<ins class="i">{_render_diff_tokens(new_tokens[j1:j2])}</ins>')
+
+    return [
+        DiffParagraph(
+            kind="replace",
+            html_content="".join(chunks),
+            clean_html=new_clean,
+            before_html=old_clean,
+            plain_text=strip_md_inline(new_para),
+            added_units=added,
+            deleted_units=deleted,
+            block_kind=new_bkind,
+            measurement_changes=find_measurement_changes(old_para, new_para),
+        )
+    ]
+
+
+def diff_paragraph_list_full(old_paras: list[str], new_paras: list[str]) -> list[DiffParagraph]:
+    """Return full aligned paragraph stream with stable target_para_index for current-manuscript paragraphs."""
+    sm = difflib.SequenceMatcher(None, old_paras, new_paras, autojunk=False)
+    results: list[DiffParagraph] = []
+    p_idx = 0
+    t_idx = 0
+
+    def push(dp: DiffParagraph) -> None:
+        nonlocal p_idx, t_idx
+        dp.para_index = p_idx
+        p_idx += 1
+        if dp.kind == "delete":
+            dp.target_para_index = None
+        else:
+            dp.target_para_index = t_idx
+            t_idx += 1
+        results.append(dp)
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for p in new_paras[j1:j2]:
+                bkind, clean = render_rich_block(p)
+                push(
+                    DiffParagraph(
+                        kind="equal",
+                        html_content=clean,
+                        clean_html=clean,
+                        before_html=clean,
+                        plain_text=strip_md_inline(p),
+                        added_units=0,
+                        deleted_units=0,
+                        block_kind=bkind,
+                    )
+                )
+        elif tag == "delete":
+            for p in old_paras[i1:i2]:
+                bkind, clean = render_rich_block(p)
+                toks = TOKEN_RE.findall(clean_md_source(p))
+                push(
+                    DiffParagraph(
+                        kind="delete",
+                        html_content=clean,
+                        clean_html="",
+                        before_html=clean,
+                        plain_text=strip_md_inline(p),
+                        added_units=0,
+                        deleted_units=count_meaningful_tokens(toks),
+                        block_kind=bkind,
+                    )
+                )
+        elif tag == "insert":
+            for p in new_paras[j1:j2]:
+                bkind, clean = render_rich_block(p)
+                toks = TOKEN_RE.findall(clean_md_source(p))
+                push(
+                    DiffParagraph(
+                        kind="insert",
+                        html_content=clean,
+                        clean_html=clean,
+                        before_html="",
+                        plain_text=strip_md_inline(p),
+                        added_units=count_meaningful_tokens(toks),
+                        deleted_units=0,
+                        block_kind=bkind,
+                    )
+                )
+        elif tag == "replace":
+            old_slice = old_paras[i1:i2]
+            new_slice = new_paras[j1:j2]
+            common = min(len(old_slice), len(new_slice))
+            for k in range(common):
+                for dp in diff_paragraph_pair(old_slice[k], new_slice[k]):
+                    push(dp)
+            for p in old_slice[common:]:
+                bkind, clean = render_rich_block(p)
+                toks = TOKEN_RE.findall(clean_md_source(p))
+                push(
+                    DiffParagraph(
+                        kind="delete",
+                        html_content=clean,
+                        clean_html="",
+                        before_html=clean,
+                        plain_text=strip_md_inline(p),
+                        added_units=0,
+                        deleted_units=count_meaningful_tokens(toks),
+                        block_kind=bkind,
+                    )
+                )
+            for p in new_slice[common:]:
+                bkind, clean = render_rich_block(p)
+                toks = TOKEN_RE.findall(clean_md_source(p))
+                push(
+                    DiffParagraph(
+                        kind="insert",
+                        html_content=clean,
+                        clean_html=clean,
+                        before_html="",
+                        plain_text=strip_md_inline(p),
+                        added_units=count_meaningful_tokens(toks),
+                        deleted_units=0,
+                        block_kind=bkind,
+                    )
+                )
+    return results
+
+
+def compute_document_sections(old_text: str | None, new_text: str) -> list[DiffSection]:
+    new_secs = split_into_sections(new_text)
+    if old_text is None:
+        sections: list[DiffSection] = []
+        for idx, (nh, np) in enumerate(new_secs):
+            paras = diff_paragraph_list_full(np, np)
+            sections.append(
+                DiffSection(
+                    heading=nh,
+                    paragraphs=paras,
+                    added_units=0,
+                    deleted_units=0,
+                    section_id=f"sec-{idx}",
+                    section_key=normalize_section_key(nh),
+                    has_changes=False,
+                )
+            )
+        return sections
+
+    old_secs = split_into_sections(old_text)
+    def comparable_heading(raw: str) -> str:
+        label = re.sub(r"^(\d+(?:\.\d+)*)[.、．\s]+", r"\1 ", raw.strip().casefold())
+        if re.fullmatch(r"(?:references?|参考文献)\s*[:：]?", label):
+            return "references"
+        return label
+
+    old_heads = [comparable_heading(h) for h, _ in old_secs]
+    new_heads = [comparable_heading(h) for h, _ in new_secs]
+    sm = difflib.SequenceMatcher(None, old_heads, new_heads, autojunk=False)
+
+    sections = []
+
+    def append_sec(heading: str, paras: list[DiffParagraph], prev_heading: str | None = None) -> None:
+        add_n = sum(p.added_units for p in paras)
+        del_n = sum(p.deleted_units for p in paras)
+        changed = any(p.kind != "equal" for p in paras) or (bool(prev_heading) and prev_heading != heading)
+        sections.append(
+            DiffSection(
+                heading=heading,
+                paragraphs=paras,
+                added_units=add_n,
+                deleted_units=del_n,
+                prev_heading=prev_heading if (prev_heading and prev_heading != heading) else None,
+                section_id=f"sec-{len(sections)}",
+                section_key=normalize_section_key(heading),
+                has_changes=changed,
+            )
+        )
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1):
+                oh, op = old_secs[i1 + k]
+                nh, np = new_secs[j1 + k]
+                append_sec(nh, diff_paragraph_list_full(op, np), prev_heading=oh)
+        elif tag == "delete":
+            for oh, op in old_secs[i1:i2]:
+                append_sec(oh, diff_paragraph_list_full(op, []))
+        elif tag == "insert":
+            for nh, np in new_secs[j1:j2]:
+                append_sec(nh, diff_paragraph_list_full([], np))
+        elif tag == "replace":
+            old_slice = old_secs[i1:i2]
+            new_slice = new_secs[j1:j2]
+            common = min(len(old_slice), len(new_slice))
+            for k in range(common):
+                oh, op = old_slice[k]
+                nh, np = new_slice[k]
+                append_sec(nh, diff_paragraph_list_full(op, np), prev_heading=oh)
+            for oh, op in old_slice[common:]:
+                append_sec(oh, diff_paragraph_list_full(op, []))
+            for nh, np in new_slice[common:]:
+                append_sec(nh, diff_paragraph_list_full([], np))
+
+    return sections
+
+
+MAX_COMPARE_VERSIONS = 8
+
+
+def build_manuscript_diffs(
+    root: Path,
+    active: dict[str, FileEntry],
+    prev_by_lang: dict[str, FileEntry],
+    git_changes: list[tuple[str, str]],
+    older_by_lang: dict[str, list[FileEntry]] | None = None,
+    explicit_baseline: bool = False,
+    read_warnings: list[str] | None = None,
+) -> list[ManuscriptDiff]:
+    dirty_paths = {rel for _, rel in git_changes}
+    results: list[ManuscriptDiff] = []
+
+    def _build_extra_baselines(
+        lang: str,
+        curr: FileEntry,
+        curr_text: str,
+        primary: ManuscriptDiff,
+    ) -> list[CompareBaseline]:
+        base_label = (
+            "上次保存"
+            if primary.source_kind == "workspace"
+            else (
+                f"v{prev_by_lang[lang].version}"
+                if lang in prev_by_lang and prev_by_lang[lang].version is not None
+                else (Path(primary.prev_rel).name if primary.prev_rel else curr.name)
+            )
+        )
+        baselines: list[CompareBaseline] = [
+            CompareBaseline(
+                id="default",
+                label=base_label,
+                pair_label=primary.pair_label,
+                prev_rel=primary.prev_rel,
+                source_kind=primary.source_kind,
+                sections=[],
+                total_added=primary.total_added,
+                total_deleted=primary.total_deleted,
+            )
+        ]
+        seen_rels: set[str] = {curr.rel_path}
+        if primary.prev_rel:
+            seen_rels.add(primary.prev_rel)
+
+        cands: list[FileEntry] = []
+        if lang in prev_by_lang:
+            cands.append(prev_by_lang[lang])
+        if older_by_lang and lang in older_by_lang:
+            cands.extend(older_by_lang[lang])
+
+        for cand in cands:
+            if len(baselines) >= MAX_COMPARE_VERSIONS:
+                break
+            if cand.rel_path in seen_rels:
+                continue
+            seen_rels.add(cand.rel_path)
+            cand_text = read_manuscript_text(root, cand.abs_path)
+            if not cand_text:
+                continue
+            cand_secs = compute_document_sections(cand_text, curr_text)
+            if cand.version is not None and curr.version is not None:
+                lbl = f"v{cand.version}"
+                plbl = f"v{cand.version} → v{curr.version}"
+            else:
+                lbl = cand.name
+                plbl = f"{cand.name} → {curr.name}"
+            baselines.append(
+                CompareBaseline(
+                    id=f"ver:{cand.rel_path}",
+                    label=lbl,
+                    pair_label=plbl,
+                    prev_rel=cand.rel_path,
+                    source_kind="version",
+                    sections=cand_secs,
+                    total_added=sum(s.added_units for s in cand_secs),
+                    total_deleted=sum(s.deleted_units for s in cand_secs),
+                )
+            )
+        return baselines
+
+    for lang in ("zh", "en"):
+        if lang not in active:
+            continue
+        curr = active[lang]
+        curr_text = read_manuscript_text(root, curr.abs_path)
+        if curr_text is None:
+            if read_warnings is not None:
+                read_warnings.append(f"无法读取主稿 {curr.rel_path}（可能超大小上限或格式损坏），已跳过差异比较")
+            results.append(
+                ManuscriptDiff(
+                    lang=lang,
+                    curr_rel=curr.rel_path,
+                    prev_rel=None,
+                    pair_label=f"{curr.name} · 读取受限",
+                    source_kind="none",
+                    sections=[],
+                    total_added=0,
+                    total_deleted=0,
+                    content_hash="",
+                )
+            )
+            continue
+        chash = short_hash(curr_text)
+
+        primary: ManuscriptDiff | None = None
+        if not explicit_baseline and curr.rel_path in dirty_paths and curr.ext != ".docx":
+            head_text = run_git_readonly(root, ["show", f"HEAD:{curr.rel_path}"])
+            if head_text is not None and head_text != curr_text:
+                secs = compute_document_sections(head_text, curr_text)
+                primary = ManuscriptDiff(
+                    lang=lang,
+                    curr_rel=curr.rel_path,
+                    prev_rel=None,
+                    pair_label=f"{curr.name} · 上次保存 → 当前修改",
+                    source_kind="workspace",
+                    sections=secs,
+                    total_added=sum(s.added_units for s in secs),
+                    total_deleted=sum(s.deleted_units for s in secs),
+                    content_hash=chash,
+                )
+
+        if primary is None:
+            prev = prev_by_lang.get(lang)
+            if prev is not None:
+                prev_text = read_manuscript_text(root, prev.abs_path)
+                if prev_text is None:
+                    if read_warnings is not None:
+                        read_warnings.append(f"无法读取对照基线 {prev.rel_path}（可能超大小上限），已仅显示现行主稿")
+                else:
+                    secs = compute_document_sections(prev_text, curr_text)
+                    if prev.version is not None and curr.version is not None:
+                        pair_label = f"v{prev.version} → v{curr.version}"
+                    else:
+                        pair_label = f"{prev.name} → {curr.name}"
+                    primary = ManuscriptDiff(
+                        lang=lang,
+                        curr_rel=curr.rel_path,
+                        prev_rel=prev.rel_path,
+                        pair_label=pair_label,
+                        source_kind="version",
+                        sections=secs,
+                        total_added=sum(s.added_units for s in secs),
+                        total_deleted=sum(s.deleted_units for s in secs),
+                        content_hash=chash,
+                    )
+
+        if primary is None:
+            secs = compute_document_sections(None, curr_text)
+            primary = ManuscriptDiff(
+                lang=lang,
+                curr_rel=curr.rel_path,
+                prev_rel=None,
+                pair_label=curr.name,
+                source_kind="none",
+                sections=secs,
+                total_added=0,
+                total_deleted=0,
+                content_hash=chash,
+            )
+
+        primary.compare_baselines = _build_extra_baselines(lang, curr, curr_text, primary)
+        results.append(primary)
+
+    return results
+
+
+# =============================================================================
+# 5. Conservative Archive Candidates & Safe Move Command
+# =============================================================================
+
+
+def build_archive_candidates(
+    root: Path,
+    entries: list[FileEntry],
+    active: dict[str, FileEntry],
+    prev_by_lang: dict[str, FileEntry],
+    older_by_lang: dict[str, list[FileEntry]],
+    meta: dict[str, Any],
+    active_texts: list[str],
+    extra_protected_rels: set[str] | None = None,
+) -> tuple[list[ArchiveCandidate], str]:
+    protected_rels = (
+        {e.rel_path for e in active.values()}
+        | {e.rel_path for e in prev_by_lang.values()}
+        | set(extra_protected_rels or set())
+    )
+    protected_names: set[str] = set(meta.get("referenced_names", set()))
+
+    for txt in active_texts:
+        for m in re.findall(r"[A-Za-z0-9_\-\u4e00-\u9fff]+\.(?:png|jpg|jpeg|svg|pdf|tif|tiff|csv|xlsx|md|docx|tex|bib|py)", txt, re.IGNORECASE):
+            protected_names.add(m.lower())
+        for m in re.findall(r"\\(?:includegraphics(?:\[[^\]]*\])?|bibliography|input|include)\{([^{}\n]+)\}", txt):
+            for part in m.split(","):
+                name = Path(part.strip()).name.lower()
+                if name:
+                    protected_names.add(name)
+                    if "." not in name:
+                        for ext in (".tex", ".bib", ".png", ".pdf", ".jpg", ".svg"):
+                            protected_names.add(name + ext)
+
+    candidates: list[ArchiveCandidate] = []
+    seen: set[str] = set()
+
+    for lang_list in older_by_lang.values():
+        for e in lang_list:
+            if e.rel_path in protected_rels or e.rel_path in seen:
+                continue
+            if e.name.lower() in protected_names or e.rel_path.lower() in protected_names:
+                continue
+            seen.add(e.rel_path)
+            candidates.append(
+                ArchiveCandidate(
+                    rel_path=e.rel_path,
+                    name=e.name,
+                    size=e.size,
+                    mtime=e.mtime,
+                    category="旧版本",
+                )
+            )
+
+    for e in entries:
+        if e.rel_path in protected_rels or e.rel_path in seen:
+            continue
+        if any(part.lower() == "_history" for part in Path(e.rel_path).parts):
+            continue
+        if e.name.lower() in protected_names:
+            continue
+        if is_backup_name(e.name) or any(part.lower().startswith(".bak") for part in Path(e.rel_path).parts):
+            seen.add(e.rel_path)
+            candidates.append(
+                ArchiveCandidate(
+                    rel_path=e.rel_path,
+                    name=e.name,
+                    size=e.size,
+                    mtime=e.mtime,
+                    category="备份",
+                )
+            )
+
+    candidates.sort(key=lambda c: (0 if c.category == "旧版本" else 1, c.rel_path))
+    return candidates, generate_archive_command(root, candidates)
+
+
+def ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def sh_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def generate_archive_command(root: Path, candidates: list[ArchiveCandidate]) -> str:
+    if not candidates:
+        return ""
+    today = dt.date.today().isoformat()
+    lines: list[str] = []
+    if os.name == "nt":
+        for c in candidates:
+            src = str(root / Path(c.rel_path))
+            dst_dir = str(root / "_archive" / today / Path(c.rel_path).parent)
+            lines.append(
+                f"New-Item -ItemType Directory -Force -Path {ps_quote(dst_dir)} | Out-Null; "
+                f"Move-Item -LiteralPath {ps_quote(src)} -Destination {ps_quote(dst_dir)}"
+            )
+    else:
+        for c in candidates:
+            src = str(root / Path(c.rel_path))
+            dst_dir = str(root / "_archive" / today / Path(c.rel_path).parent)
+            lines.append(f"mkdir -p {sh_quote(dst_dir)} && mv -n {sh_quote(src)} {sh_quote(dst_dir)}/")
+    return "\n".join(lines)
+
+
+# =============================================================================
+# 6. Plan B Exact Anchor Binding + Workbench Payload Assembly
+# =============================================================================
+
+
+def _ledger_file_matches_target(rev_file: str, curr_rel: str) -> bool:
+    """Return False when a ledger entry explicitly targets a different manuscript family/track."""
+    if not rev_file or not curr_rel:
+        return True
+    rf = rev_file.replace("\\", "/").strip()
+    cf = curr_rel.replace("\\", "/").strip()
+    if rf.lower() == cf.lower():
+        return True
+    if compute_family_key(rf) == compute_family_key(cf):
+        return True
+    # Also allow cross-dir same-stem family (e.g. versions/manuscript_v36.md vs 01_主稿/manuscript_v37.md)
+    rf_name = Path(compute_family_key(rf)).name
+    cf_name = Path(compute_family_key(cf)).name
+    return rf_name == cf_name
+
+
+def _find_all_occurrences(haystack: str, needle: str) -> list[int]:
+    if not needle:
+        return []
+    hits: list[int] = []
+    start = 0
+    while True:
+        idx = haystack.find(needle, start)
+        if idx < 0:
+            break
+        hits.append(idx)
+        start = idx + max(1, len(needle))
+    return hits
+
+
+def anchor_ledger_to_sections(
+    sections: list[DiffSection],
+    history: dict[str, Any],
+    curr_rel: str = "",
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+    """Bind Plan-B paragraph ledger entries (exact vs ambiguous vs stale) using file + quote + prefix/suffix."""
+    sec_reasons_map: dict[str, list[dict[str, Any]]] = {}
+    para_reasons_map: dict[str, list[dict[str, Any]]] = {}
+
+    sec_by_key: dict[str, list[DiffSection]] = {}
+    for s in sections:
+        sec_by_key.setdefault(s.section_key, []).append(s)
+
+    # 1. Plan B paragraph revisions with strict file + context disambiguation
+    for rev in history.get("ledger_revisions", []):
+        if rev.get("target_type") != "paragraph":
+            continue
+        if not _ledger_file_matches_target(rev.get("file") or "", curr_rel):
+            continue
+
+        quote = rev.get("quote") or ""
+        prefix = (rev.get("prefix") or "").strip()
+        suffix = (rev.get("suffix") or "").strip()
+        hint_para_idx = rev.get("para_index")
+        skey = rev.get("section_key") or ""
+        matched_sec_id: str | None = None
+        matched_para_idx: int | None = None
+
+        # Search within matching section first, then across all sections
+        search_secs = sec_by_key.get(skey, []) if skey else []
+        if not search_secs:
+            search_secs = sections
+
+        raw_hits: list[tuple[DiffSection, DiffParagraph, int]] = []
+        if quote:
+            for sec in search_secs:
+                for p in sec.paragraphs:
+                    if p.kind == "delete":
+                        continue
+                    for pos in _find_all_occurrences(p.plain_text, quote):
+                        raw_hits.append((sec, p, pos))
+
+        filtered_hits = raw_hits
+        if len(filtered_hits) > 0 and (prefix or suffix):
+            ctx_hits: list[tuple[DiffSection, DiffParagraph, int]] = []
+            for sec, p, pos in filtered_hits:
+                before_txt = p.plain_text[max(0, pos - max(len(prefix) + 8, 24)) : pos]
+                after_txt = p.plain_text[pos + len(quote) : pos + len(quote) + max(len(suffix) + 8, 24)]
+                pre_ok = (not prefix) or (prefix in before_txt)
+                suf_ok = (not suffix) or (suffix in after_txt)
+                if pre_ok and suf_ok:
+                    ctx_hits.append((sec, p, pos))
+            filtered_hits = ctx_hits
+
+        if len(filtered_hits) > 1 and isinstance(hint_para_idx, int):
+            idx_hits = [
+                h for h in filtered_hits
+                if h[1].target_para_index == hint_para_idx
+            ]
+            if len(idx_hits) == 1:
+                filtered_hits = idx_hits
+
+        unique_paras = list(dict.fromkeys((h[0].section_id, h[1].para_index) for h in filtered_hits))
+        if len(unique_paras) == 1:
+            if not rev.get("file") and not skey:
+                match_state = "ambiguous"
+            else:
+                matched_sec_id, matched_para_idx = unique_paras[0]
+                match_state = "exact"
+        elif len(unique_paras) > 1:
+            match_state = "ambiguous"
+        else:
+            match_state = "stale"
+
+        if match_state == "stale" and quote and search_secs:
+            sample_txt = " ".join(p.plain_text for p in search_secs[0].paragraphs[:3])
+            quote_is_cjk = bool(CJK_RE.search(quote))
+            sec_is_cjk = bool(CJK_RE.search(sample_txt))
+            if quote_is_cjk != sec_is_cjk:
+                match_state = "section"
+
+        entry_payload = {
+            "event_id": rev["event_id"],
+            "version": rev["to_version"] or rev["date"],
+            "from_version": rev["from_version"],
+            "date": rev["date"],
+            "reason_tag": rev["reason_tag"],
+            "why": rev["why"],
+            "trigger": rev["trigger"],
+            "quote": quote,
+            "before_snippet": rev["before_snippet"],
+            "after_snippet": rev["after_snippet"],
+            "source": "revision_ledger.jsonl",
+            "superseded": rev.get("superseded", False),
+            "match_state": match_state,
+        }
+
+        if matched_sec_id is not None and matched_para_idx is not None:
+            key = f"{matched_sec_id}:{matched_para_idx}"
+            para_reasons_map.setdefault(key, []).append(entry_payload)
+            sec_reasons_map.setdefault(matched_sec_id, []).append(entry_payload)
+        else:
+            # Explicit stale/ambiguous fallback: never pretend it uniquely points to a live paragraph
+            target_secs = sec_by_key.get(skey, [])
+            if target_secs:
+                sec_reasons_map.setdefault(target_secs[0].section_id, []).append(entry_payload)
+
+    # 2. Plan A section-level reasons from existing project logs
+    plan_a_by_key = history.get("section_reasons", {})
+    for sec in sections:
+        existing_whys = {r["why"][:28] for r in sec_reasons_map.get(sec.section_id, [])}
+        # Match exact key or parent major section (e.g. "4" for "4.1" only if exact empty)
+        candidates = list(plan_a_by_key.get(sec.section_key, []))
+        for item in candidates:
+            if item["why"][:28] in existing_whys:
+                continue
+            existing_whys.add(item["why"][:28])
+            sec_reasons_map.setdefault(sec.section_id, []).append(
+                {
+                    "event_id": "",
+                    "version": item.get("version", ""),
+                    "from_version": "",
+                    "date": item.get("date", ""),
+                    "reason_tag": item.get("reason_tag", "版本演进"),
+                    "why": item["why"],
+                    "trigger": item.get("source", ""),
+                    "quote": "",
+                    "before_snippet": "",
+                    "after_snippet": "",
+                    "source": item.get("source", ""),
+                    "superseded": False,
+                    "match_state": "section",
+                }
+            )
+
+    # Sort section reasons so active (non-superseded) and newest entries always precede superseded ones before UI cap
+    for sid, rlist in sec_reasons_map.items():
+        rlist.sort(key=lambda r: (1 if r.get("superseded") else 0, -(int(re.search(r"\d+", r.get("version") or "0").group(0)) if re.search(r"\d+", r.get("version") or "") else 0)))
+    return sec_reasons_map, para_reasons_map
+
+
+def _build_version_title_map(history: dict[str, Any]) -> dict[str, str]:
+    """Map lowercase version tags (e.g. 'v40') to concise human-readable labels from timeline."""
+    out: dict[str, str] = {}
+    for item in history.get("timeline", []):
+        ver = str(item.get("version") or "").strip().lower()
+        if not ver or not ver.startswith("v"):
+            continue
+        if ver in out:
+            continue
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        # Strip redundant leading version tag or punctuation
+        title = re.sub(r"^v\d{1,3}\s*[·：:、\-\s]*", "", title, flags=re.IGNORECASE).strip()
+        title = re.sub(r"\s*（[^）]{12,}）$", "", title).strip()
+        if len(title) > 22:
+            title = title[:21] + "…"
+        if title:
+            out[ver] = title
+    return out
+
+
+def _serialize_diff_sections(
+    sections: list[DiffSection],
+    sec_reasons: dict[str, list[dict[str, Any]]],
+    para_reasons: dict[str, list[dict[str, Any]]],
+    available_figs: set[str],
+    compact: bool = False,
+) -> list[dict[str, Any]]:
+    caption_fig_re = re.compile(
+        r"^(?:图\s*(\d{1,3}[a-z]?)(?:\s*[:：.。|—–\-]|\s+[^\s]{2,})|Fig(?:ure)?\.?\s*(S?\d{1,3}[a-z]?)\s*[:：.|—–\-])",
+        re.IGNORECASE,
+    )
+    embedded_once: set[str] = set()
+    secs_json: list[dict[str, Any]] = []
+    for s in sections:
+        paras_json = []
+        for p in s.paragraphs:
+            pkey = f"{s.section_id}:{p.para_index}"
+            embed_fig = ""
+            if p.kind != "delete" and p.block_kind == "text":
+                m_cap = caption_fig_re.match(p.plain_text.strip())
+                if m_cap:
+                    raw_f = (m_cap.group(1) or m_cap.group(2) or "").strip()
+                    m_fp = re.match(r"^([sS]?)(\d{1,3})([a-zA-Z]?)$", raw_f)
+                    if m_fp:
+                        flbl = f"Fig. {'S' if m_fp.group(1) else ''}{int(m_fp.group(2))}{m_fp.group(3).lower()}"
+                    else:
+                        flbl = f"Fig. {raw_f}"
+                    if flbl in available_figs and flbl not in embedded_once:
+                        embed_fig = flbl
+                        embedded_once.add(flbl)
+            is_eq_compact = compact and p.kind == "equal"
+            paras_json.append(
+                {
+                    "idx": p.para_index,
+                    "target_idx": p.target_para_index,
+                    "kind": p.kind,
+                    "block_kind": p.block_kind,
+                    "embed_fig": embed_fig,
+                    "clean_html": p.clean_html,
+                    "diff_html": "" if is_eq_compact else p.html_content,
+                    "before_html": "" if is_eq_compact else p.before_html,
+                    "plain": p.plain_text,
+                    "reasons": para_reasons.get(pkey, []),
+                    **({"measurement_changes": p.measurement_changes} if p.measurement_changes else {}),
+                }
+            )
+        secs_json.append(
+            {
+                "id": s.section_id,
+                "key": s.section_key,
+                "heading": s.heading,
+                "prev_heading": s.prev_heading or "",
+                "added": s.added_units,
+                "deleted": s.deleted_units,
+                "has_changes": s.has_changes,
+                "reasons": sec_reasons.get(s.section_id, [])[:6],
+                "paragraphs": paras_json,
+            }
+        )
+    return secs_json
+
+
+def compute_arbitrary_diff_payload(
+    model: dict[str, Any],
+    lang: str,
+    from_rel: str,
+    to_rel: str,
+) -> dict[str, Any]:
+    """Safely compute a read-only diff between any two known manuscript versions of the same language."""
+    all_vers: list[FileEntry] = model.get("all_versions_by_lang", {}).get(lang, [])
+    by_rel = {e.rel_path: e for e in all_vers}
+    if from_rel not in by_rel or to_rel not in by_rel:
+        raise ValueError("invalid_version")
+    if from_rel == to_rel:
+        raise ValueError("same_version")
+
+    src = by_rel[from_rel]
+    dst = by_rel[to_rel]
+    root_path = Path(model["root"])
+    src_text = read_manuscript_text(root_path, src.abs_path)
+    dst_text = read_manuscript_text(root_path, dst.abs_path)
+    if src_text is None or dst_text is None:
+        raise ValueError("unreadable_version")
+    secs = compute_document_sections(src_text, dst_text)
+
+    if src.version is not None and dst.version is not None:
+        pair_label = f"v{src.version} → v{dst.version}"
+    else:
+        pair_label = f"{src.name} → {dst.name}"
+
+    curr_rel = ""
+    for e in model.get("active_list", []):
+        if e.lang == lang:
+            curr_rel = e.rel_path
+            break
+
+    available_figs = {f.label for f in model.get("figures", [])} if to_rel == curr_rel else set()
+    history = model.get("history", {})
+    sec_reasons, para_reasons = (
+        anchor_ledger_to_sections(secs, history, curr_rel=to_rel) if to_rel == curr_rel else ({}, {})
+    )
+    secs_json = _serialize_diff_sections(secs, sec_reasons, para_reasons, available_figs, compact=True)
+    return {
+        "lang": lang,
+        "from_rel": from_rel,
+        "to_rel": to_rel,
+        "pair_label": pair_label,
+        "is_readonly": to_rel != curr_rel,
+        "source_kind": "version",
+        "total_added": sum(s.added_units for s in secs),
+        "total_deleted": sum(s.deleted_units for s in secs),
+        "sections": secs_json,
+    }
+
+
+def _build_timeline_payload(
+    timeline: list[dict[str, Any]],
+    manuscripts: list[dict[str, Any]],
+    versions_by_lang: dict[str, list[FileEntry]],
+    root: Path,
+    live: bool,
+    word_index: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    by_path: dict[str, list[tuple[dict[str, Any], FileEntry]]] = {}
+    by_number: dict[int, list[tuple[dict[str, Any], FileEntry]]] = {}
+    for ms in manuscripts:
+        for version in versions_by_lang.get(ms["lang"], []):
+            match = (ms, version)
+            by_path.setdefault(os.path.normcase(version.rel_path), []).append(match)
+            if version.version is not None:
+                by_number.setdefault(version.version, []).append(match)
+
+    rows = []
+    covered: set[str] = set()
+    for item in timeline:
+        row = dict(item)
+        location = row.pop("location", "")
+        rows.append(row)
+        if location:
+            path = resolve_safe_in_root(root, location)
+            matches = by_path.get(os.path.normcase(path.relative_to(root).as_posix()), []) if path else []
+        else:
+            tag = re.fullmatch(r"v(\d{1,3})", row.get("version", ""), re.IGNORECASE)
+            matches = by_number.get(int(tag.group(1)), []) if tag else []
+        if len(matches) != 1:
+            continue
+
+        ms, version = matches[0]
+        covered.add(version.rel_path)
+        if version.version is not None:
+            row["version"] = f"v{version.version}"
+        lang = ms["lang"]
+        versions = versions_by_lang[lang]
+        current = next(entry for entry in versions if entry.rel_path == ms["curr_rel"])
+        disk_baselines = [b for b in ms["compare_baselines"] if b["source_kind"] == "version"]
+        if version.rel_path == current.rel_path:
+            if disk_baselines:
+                baseline = disk_baselines[0]
+                row["comparison"] = {
+                    "lang": lang, "from_rel": baseline["prev_rel"], "to_rel": current.rel_path,
+                    "pair_label": baseline["pair_label"], "baseline_id": baseline["id"],
+                }
+            continue
+
+        source, target = version, current
+        if live and version.version is not None:
+            earlier = [e for e in versions if e.version is not None and e.version < version.version]
+            if earlier:
+                nearest = max(e.version for e in earlier)
+                predecessors = [e for e in earlier if e.version == nearest]
+                if len(predecessors) == 1:
+                    source, target = predecessors[0], version
+
+        baseline = next((b for b in disk_baselines if b["prev_rel"] == source.rel_path), None) if target == current else None
+        if not (baseline or live):
+            continue
+        if baseline:
+            label = baseline["pair_label"]
+        elif source.version is not None and target.version is not None:
+            label = f"v{source.version} → v{target.version}"
+        else:
+            label = f"{source.name} → {target.name}"
+        row["comparison"] = {
+            "lang": lang, "from_rel": source.rel_path, "to_rel": target.rel_path,
+            "pair_label": label, "baseline_id": baseline["id"] if baseline else "",
+        }
+    for lang, group in (word_index or {}).get("languages", {}).items():
+        ms = next(m for m in manuscripts if m["lang"] == lang)
+        records = group["versions"]
+        labels = {r["rel"]: f"#{len(records)-i:02d}" for i, r in enumerate(records)}
+        bases = {b["prev_rel"]: b for b in ms["compare_baselines"] if b["source_kind"] == "version"}
+        current = group["current"]
+        for i, record in enumerate(records):
+            rel = record["rel"]
+            if rel in covered:
+                continue
+            summary = [record["date_source"], format_parent_dir(rel) or "项目根目录"]
+            via = record["matched_with"]
+            if via:
+                summary.append(f'与 {labels[via]} 的正文指纹重合约 {record["overlap"]:.1%}')
+            if record["same_text_as_previous"]:
+                summary.append("与前一份提取文字相同，文件不同")
+            if record["aliases"]:
+                summary.append(f'另有 {len(record["aliases"])} 份相同副本')
+            row = {"version": labels[rel], "title": Path(rel).name, "date": record["date"],
+                   "summary": " · ".join(summary), "tag": "当前" if rel == current else "推测关联"}
+            source, target = rel, current
+            if rel == current:
+                source = next(iter(bases), "")
+            elif live and i + 1 < len(records):
+                source, target = records[i + 1]["rel"], rel
+            base = bases.get(source) if target == current else None
+            if source and (live or base):
+                row["comparison"] = {
+                    "lang": lang, "from_rel": source, "to_rel": target,
+                    "pair_label": f"{labels.get(source, Path(source).name)} → {labels[target]}",
+                    "baseline_id": base["id"] if base else "",
+                }
+            rows.append(row)
+    return rows
+
+
+def build_workbench_payload(
+    model: dict[str, Any],
+    live_asset_mode: bool = False,
+    share_mode: bool = False,
+) -> dict[str, Any]:
+    history = model["history"]
+    manuscripts_payload: list[dict[str, Any]] = []
+    ver_titles = {} if share_mode else _build_version_title_map(history)
+    all_vers_by_lang: dict[str, list[FileEntry]] = model.get("all_versions_by_lang", {})
+    asset_registry: dict[str, tuple[Path, str]] = {}
+
+    def register_asset(abs_path: Path | None, variant: str, fallback_src: str) -> str:
+        if live_asset_mode and abs_path is not None and abs_path.is_file():
+            aid = short_hash(f"{abs_path.as_posix()}|{variant}")
+            asset_registry[aid] = (abs_path, variant)
+            return f"/api/asset?id={aid}"
+        if share_mode and fallback_src.startswith("file:"):
+            return ""
+        return fallback_src
+
+    available_figs = {f.label for f in model["figures"]}
+
+    for d in model["diffs"]:
+        word_group = {} if share_mode else model.get("word_index", {}).get("languages", {}).get(d.lang, {})
+        records = word_group.get("versions", [])
+        labels = {r["rel"]: f"#{len(records)-i:02d}" for i, r in enumerate(records)}
+        sec_reasons, para_reasons = ({}, {}) if share_mode else anchor_ledger_to_sections(d.sections, history, curr_rel=d.curr_rel)
+        secs_json = _serialize_diff_sections(d.sections, sec_reasons, para_reasons, available_figs, compact=False)
+
+        baselines_json: list[dict[str, Any]] = []
+        src_baselines = d.compare_baselines[:1] if share_mode else d.compare_baselines
+        for idx_b, b in enumerate(src_baselines):
+            b_title = ver_titles.get(b.label.lower(), "")
+            disp = f"{b.pair_label} · {b_title}" if b_title else b.pair_label
+            if b.prev_rel in labels:
+                disp = f"{labels[b.prev_rel]} → {labels[d.curr_rel]} · {Path(b.prev_rel).name}"
+            if idx_b == 0:
+                baselines_json.append(
+                    {
+                        "id": b.id,
+                        "label": b.label,
+                        "title": b_title,
+                        "pair_label": b.pair_label,
+                        "display_label": disp,
+                        "prev_rel": b.prev_rel or "",
+                        "source_kind": b.source_kind,
+                        "total_added": b.total_added,
+                        "total_deleted": b.total_deleted,
+                        "use_primary": True,
+                    }
+                )
+            else:
+                b_sec_reasons, b_para_reasons = anchor_ledger_to_sections(b.sections, history, curr_rel=d.curr_rel)
+                baselines_json.append(
+                    {
+                        "id": b.id,
+                        "label": b.label,
+                        "title": b_title,
+                        "pair_label": b.pair_label,
+                        "display_label": disp,
+                        "prev_rel": b.prev_rel or "",
+                        "source_kind": b.source_kind,
+                        "total_added": b.total_added,
+                        "total_deleted": b.total_deleted,
+                        "use_primary": False,
+                        "sections": _serialize_diff_sections(
+                            b.sections, b_sec_reasons, b_para_reasons, available_figs, compact=True
+                        ),
+                    }
+                )
+
+        all_vers_json: list[dict[str, Any]] = []
+        if not share_mode:
+            for ve in all_vers_by_lang.get(d.lang, []):
+                v_lbl = f"v{ve.version}" if ve.version is not None else ve.name
+                v_title = ver_titles.get(v_lbl.lower(), "")
+                is_curr = ve.rel_path == d.curr_rel
+                disp_v = v_lbl
+                if v_title:
+                    disp_v += f" · {v_title}"
+                if ve.rel_path in labels:
+                    disp_v = f"{labels[ve.rel_path]} · {ve.name}"
+                if is_curr:
+                    disp_v += "（当前）"
+                all_vers_json.append(
+                    {
+                        "rel_path": ve.rel_path,
+                        "name": ve.name,
+                        "version_label": v_lbl,
+                        "title": v_title,
+                        "display_label": disp_v,
+                        "mtime": format_mtime(ve.mtime),
+                        "is_current": is_curr,
+                    }
+                )
+
+        manuscripts_payload.append(
+            {
+                "lang": d.lang,
+                "label": "中文" if d.lang == "zh" else "英文",
+                "curr_rel": d.curr_rel,
+                "curr_name": Path(d.curr_rel).name,
+                "prev_rel": d.prev_rel or "",
+                "pair_label": d.pair_label,
+                "source_kind": d.source_kind,
+                "content_hash": d.content_hash,
+                "total_added": d.total_added,
+                "total_deleted": d.total_deleted,
+                "sections": secs_json,
+                "compare_baselines": baselines_json,
+                "all_versions": all_vers_json,
+            }
+        )
+
+    figures_payload = []
+    fig_timelines = history.get("figure_timelines", {})
+    for f in model["figures"]:
+        asset = None if f.embedded else f.abs_path
+        f_thumb = register_asset(asset, "thumb", f.thumb_src) if f.previewable else ""
+        f_full = register_asset(asset, "full", f.full_src) if f.previewable else ""
+        vers_out = []
+        if not share_mode:
+            for v in f.versions:
+                v_thumb = register_asset(v.abs_path, "thumb", v.thumb_src) if v.thumb_src else ""
+                v_full = register_asset(v.abs_path, "full", v.full_src) if v.full_src else ""
+                vers_out.append(
+                    {
+                        "id": v.id,
+                        "label": v.label,
+                        "date": v.date,
+                        "size": v.size,
+                        "rel_path": v.rel_path,
+                        "thumb_src": v_thumb,
+                        "full_src": v_full,
+                    }
+                )
+        figures_payload.append(
+            {
+                "label": f.label,
+                "name": Path(f.rel_path).name,
+                "rel_path": f.rel_path,
+                "dir": format_parent_dir(f.rel_path),
+                "size": format_size(f.size),
+                "mtime": format_mtime(f.mtime),
+                "format_tag": f.format_tag,
+                "previewable": bool(f.previewable and (f_full or f_thumb)),
+                "thumb_src": f_thumb,
+                "full_src": f_full,
+                "history": [] if share_mode else fig_timelines.get(f.label, []),
+                "versions": vers_out,
+            }
+        )
+
+    active_files = [
+        {
+            "lang": "中文" if e.lang == "zh" else "EN",
+            "name": e.name,
+            "rel_path": e.rel_path,
+            "dir": format_parent_dir(e.rel_path),
+            "abs_path": "" if share_mode else str(e.abs_path),
+            "stat": f"{e.word_count:,} {'字' if e.lang == 'zh' else '词'}" if e.word_count else format_size(e.size),
+            "mtime": format_mtime(e.mtime),
+        }
+        for e in model["active_list"]
+    ]
+
+    companions = (
+        []
+        if share_mode
+        else [
+            {
+                "role": c.role,
+                "name": c.name,
+                "rel_path": c.rel_path,
+                "dir": format_parent_dir(c.rel_path),
+                "href": c.abs_path.as_uri(),
+                "abs_path": str(c.abs_path),
+                "size": format_size(c.size),
+            }
+            for c in model["companions"]
+        ]
+    )
+
+    archives = (
+        []
+        if share_mode
+        else [
+            {
+                "category": a.category,
+                "name": a.name,
+                "rel_path": a.rel_path,
+                "dir": format_parent_dir(a.rel_path),
+                "size": format_size(a.size),
+                "date": format_date(a.mtime),
+            }
+            for a in model["archives"]
+        ]
+    )
+
+    out_payload: dict[str, Any] = {
+        "project_id": model["project_id"],
+        "project_name": model["project_name"],
+        "venue": model["venue"] or "",
+        "version_tag": model["version_tag"] or "",
+        "latest_date": model["latest_date"],
+        "share_mode": share_mode,
+        "ledger_path": "" if share_mode else (history.get("ledger_path") or ""),
+        "diagnostics": model.get("diagnostics", {}),
+        "manuscripts": manuscripts_payload,
+        "figures": figures_payload,
+        "timeline": [] if share_mode else _build_timeline_payload(
+            history.get("timeline", []), manuscripts_payload, all_vers_by_lang, Path(model["root"]), live_asset_mode,
+            model.get("word_index"),
+        ),
+        "word_index": {} if share_mode else model.get("word_index", {}),
+        "settled": [] if share_mode else history.get("settled", []),
+        "guards": [] if share_mode else history.get("guards", []),
+        "decisions": [] if share_mode else [dataclasses.asdict(d) for d in model["decisions"]],
+        "comment_results": {} if share_mode else history.get("comment_results", {}),
+        "active_files": active_files,
+        "companions": companions,
+        "workspace_substantive": []
+        if share_mode
+        else [
+            {"status": st, "name": Path(rel).name, "rel_path": rel, "dir": format_parent_dir(rel)}
+            for st, rel in model["workspace_substantive"]
+        ],
+        "noise_changes": [] if share_mode else [{"status": st, "rel_path": rel} for st, rel in model["noise_changes"]],
+        "archives": archives,
+        "archive_cmd": "" if share_mode else model["archive_cmd"],
+    }
+    if live_asset_mode:
+        out_payload["_asset_registry"] = asset_registry
+    return out_payload
+
+
+def render_html_document(
+    model: dict[str, Any],
+    template_path: Path | None = None,
+    share_mode: bool = False,
+) -> str:
+    if template_path is None:
+        template_path = Path(__file__).resolve().parent.parent / "templates" / "workbench.html"
+    template = template_path.read_text(encoding="utf-8")
+    payload = build_workbench_payload(model, live_asset_mode=False, share_mode=share_mode)
+    safe_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    page_title = model["project_name"]
+    if model["version_tag"]:
+        page_title = f'{model["project_name"]} · {model["version_tag"]}'
+    return template.replace("{{PAGE_TITLE}}", html.escape(page_title)).replace("{{WORKBENCH_DATA}}", safe_json)
+
+
+# =============================================================================
+# 7. Orchestrator & CLI
+# =============================================================================
+
+
+def analyze_project(
+    root: Path,
+    manuscript_override: str | None = None,
+    baseline_override: str | None = None,
+    fig_dir_override: str | None = None,
+    skip_image_embed: bool = False,
+) -> dict[str, Any]:
+    root = root.resolve()
+    entries = scan_directory(root)
+    meta = parse_writing_metadata(root)
+    if fig_dir_override:
+        cand_fd = resolve_safe_in_root(root, fig_dir_override)
+        if not cand_fd or not cand_fd.is_dir():
+            raise ValueError(f"--fig-dir not found inside project root: {fig_dir_override}")
+        meta["figure_dir"] = cand_fd.relative_to(root).as_posix()
+    if manuscript_override:
+        cand_ms = resolve_safe_in_root(root, manuscript_override)
+        if not cand_ms or not cand_ms.is_file():
+            raise ValueError(f"--manuscript not found inside project root: {manuscript_override}")
+    if baseline_override:
+        cand_bl = resolve_safe_in_root(root, baseline_override)
+        if not cand_bl or not cand_bl.is_file():
+            raise ValueError(f"--baseline not found inside project root: {baseline_override}")
+
+    active, prev_by_lang, older_by_lang, debug_scores = pick_manuscripts(
+        root,
+        entries,
+        meta,
+        manuscript_override=manuscript_override,
+        baseline_override=baseline_override,
+    )
+
+    used_tex_deps: set[str] = set()
+    active_texts: list[str] = []
+    for e in active.values():
+        t_val = read_manuscript_text(root, e.abs_path, used_deps=used_tex_deps)
+        if t_val is not None:
+            active_texts.append(t_val)
+    companions = collect_companions(root, entries, active, meta)
+    embedded = []
+    if not meta.get("figure_dir") and len(active) == 1:
+        sole = next(iter(active.values()))
+        if sole.ext == ".docx":
+            embedded = embedded_word_figures(sole)
+    figures, fig_diagnostics = collect_figures(
+        root,
+        entries,
+        meta,
+        active_texts,
+        skip_image_embed=skip_image_embed,
+        strict_fig_dir=bool(fig_dir_override),
+        embedded=embedded,
+    )
+
+    # Surface native Word review comments when active manuscript is .docx
+    docx_comments: list[DecisionItem] = []
+    for e in active.values():
+        if e.ext == ".docx":
+            docx_comments.extend(extract_docx_comments_safe(e.abs_path))
+    if docx_comments:
+        meta["decisions"] = (meta["decisions"] + docx_comments)[:8]
+    fig_diagnostics["docx_comments_count"] = len(docx_comments)
+
+    read_warnings: list[str] = []
+    has_git, git_changes = inspect_git_status(root)
+    diffs = build_manuscript_diffs(
+        root,
+        active,
+        prev_by_lang,
+        git_changes,
+        older_by_lang=older_by_lang,
+        explicit_baseline=bool(baseline_override),
+        read_warnings=read_warnings,
+    )
+    if read_warnings:
+        fig_diagnostics["read_warnings"] = read_warnings
+
+    active_rels = {e.rel_path for e in active.values()}
+    ws_substantive: list[tuple[str, str]] = []
+    noise_changes: list[tuple[str, str]] = []
+    for code, rel in git_changes:
+        if rel in active_rels:
+            continue
+        status_lbl = "新增" if "?" in code or "A" in code else ("删除" if "D" in code else "修改")
+        if is_noise_path(rel) or rel.startswith("output/"):
+            noise_changes.append((status_lbl, rel))
+        else:
+            ws_substantive.append((status_lbl, rel))
+
+    # Detect recently regenerated active figures ignored by .gitignore (mtime newer than latest Git commit)
+    if has_git and figures:
+        head_ts_raw = run_git_readonly(root, ["log", "-1", "--format=%ct"])
+        try:
+            head_ts = float(head_ts_raw.strip()) if head_ts_raw and head_ts_raw.strip() else None
+        except ValueError:
+            head_ts = None
+        if head_ts is not None:
+            seen_ws = {rel for _, rel in ws_substantive}
+            for fig in figures:
+                if fig.rel_path not in seen_ws and fig.mtime > head_ts + 2.0:
+                    ws_substantive.append(("图件更新", fig.rel_path))
+                    seen_ws.add(fig.rel_path)
+
+    archives, archive_cmd = build_archive_candidates(
+        root,
+        entries,
+        active,
+        prev_by_lang,
+        older_by_lang,
+        meta,
+        active_texts,
+        extra_protected_rels=(used_tex_deps | {c.rel_path for c in companions} | {f.rel_path for f in figures}
+                              | {e.rel_path for e in entries if e.ext == ".docx"}),
+    )
+
+    history = extract_project_history(root, [f.label for f in figures])
+    if history.get("ledger_invalid_lines") or history.get("ledger_truncated"):
+        lw: list[str] = []
+        if history.get("ledger_invalid_lines"):
+            lw.append(f"账本跳过 {history['ledger_invalid_lines']} 条格式异常或不完整记录")
+        if history.get("ledger_truncated"):
+            lw.append("账本超过读取预算上限，末尾部分事件未载入")
+        fig_diagnostics["ledger_warnings"] = lw
+
+    active_list: list[FileEntry] = []
+    for lang in ("en", "zh"):
+        if lang in active:
+            active_list.append(active[lang])
+
+    project_id = compute_project_id(root)
+
+    versions = [e.version for e in active_list if e.version is not None]
+    version_tag = f"v{max(versions)}" if versions else ""
+    latest_mtime = max(
+        (e.mtime for e in active_list),
+        default=max((e.mtime for e in entries), default=dt.datetime.now().timestamp()),
+    )
+
+    all_versions_by_lang: dict[str, list[FileEntry]] = {}
+    for lang, curr in active.items():
+        seen_v: set[str] = set()
+        vlist: list[FileEntry] = []
+        for cand in [curr] + ([prev_by_lang[lang]] if lang in prev_by_lang else []) + older_by_lang.get(lang, []):
+            if cand.rel_path not in seen_v:
+                seen_v.add(cand.rel_path)
+                vlist.append(cand)
+        all_versions_by_lang[lang] = vlist
+
+    return {
+        "root": str(root),
+        "project_id": project_id,
+        "project_name": root.name,
+        "venue": meta["venue"],
+        "version_tag": version_tag,
+        "latest_date": format_mtime(latest_mtime),
+        "total_files": len(entries),
+        "has_git": has_git,
+        "active_list": active_list,
+        "all_versions_by_lang": all_versions_by_lang,
+        "word_index": meta["word_index"],
+        "companions": companions,
+        "figures": figures,
+        "diffs": diffs,
+        "workspace_substantive": ws_substantive,
+        "noise_changes": noise_changes,
+        "decisions": meta["decisions"],
+        "diagnostics": fig_diagnostics,
+        "archives": archives,
+        "archive_cmd": archive_cmd,
+        "history": history,
+        "debug": {"scores": debug_scores},
+    }
+
+
+def serialize_summary(model: dict[str, Any]) -> dict[str, Any]:
+    history = model["history"]
+    timeline_ms = [{"lang": d.lang, "curr_rel": d.curr_rel, "compare_baselines": []} for d in model["diffs"]]
+    timeline = _build_timeline_payload(history.get("timeline", []), timeline_ms,
+                                       model.get("all_versions_by_lang", {}), Path(model["root"]), False,
+                                       model.get("word_index"))
+    return {
+        "schema": "scientific-project-viewer.summary.v1",
+        "project_id": model["project_id"],
+        "project_name": model["project_name"],
+        "venue": model["venue"],
+        "version_tag": model["version_tag"],
+        "total_files": model["total_files"],
+        "diagnostics": model.get("diagnostics", {}),
+        "word_index": model.get("word_index", {}),
+        "has_git": model["has_git"],
+        "ledger_path": history.get("ledger_path"),
+        "active_manuscripts": [
+            {
+                "lang": e.lang,
+                "name": e.name,
+                "rel_path": e.rel_path,
+                "version": e.version,
+                "word_count": e.word_count,
+            }
+            for e in model["active_list"]
+        ],
+        "companions": [{"role": c.role, "rel_path": c.rel_path} for c in model["companions"]],
+        "figures": [
+            {
+                "label": f.label,
+                "rel_path": f.rel_path,
+                "previewable": f.previewable,
+                "history_events": len(history.get("figure_timelines", {}).get(f.label, [])),
+            }
+            for f in model["figures"]
+        ],
+        "diffs": [
+            {
+                "lang": d.lang,
+                "pair_label": d.pair_label,
+                "source_kind": d.source_kind,
+                "sections_total": len(d.sections),
+                "sections_changed": sum(1 for s in d.sections if s.has_changes),
+                "total_added": d.total_added,
+                "total_deleted": d.total_deleted,
+            }
+            for d in model["diffs"]
+        ],
+        "timeline_count": len(timeline),
+        "settled_count": len(history.get("settled", [])),
+        "guards_count": len(history.get("guards", [])),
+        "workspace_substantive": model["workspace_substantive"],
+        "noise_changes": model["noise_changes"],
+        "decisions": [dataclasses.asdict(d) for d in model["decisions"]],
+        "archives": [
+            {"category": a.category, "rel_path": a.rel_path, "size": a.size}
+            for a in model["archives"]
+        ],
+        "debug": model["debug"],
+    }
+
+
+def default_output_path(root: Path) -> Path:
+    """Compute default HTML output path without creating directories before boundary validation."""
+    slug = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", root.name).strip("_") or "project"
+    return Path(tempfile.gettempdir()) / "scientific-project-viewer" / f"{slug}.html"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Read-only scientific review workbench generator (Plan A + Plan B)."
+    )
+    parser.add_argument("--root", required=True, help="Target scientific project directory (read-only).")
+    parser.add_argument("--out", help="Output HTML file path (defaults to system temp directory).")
+    parser.add_argument("--json", dest="json_out", help="Optional path to write structured JSON summary.")
+    parser.add_argument("--index-only", action="store_true", help="Write a private draft index to --json without rendering HTML or computing diffs.")
+    parser.add_argument("--since-index", help="Compare the selected Word files with a prior private index from the same project.")
+    parser.add_argument("--open", action="store_true", help="Open generated HTML or live server in the default browser.")
+    parser.add_argument("--serve", action="store_true", help="Run localhost live workbench server with auto-refresh & inbox persistence.")
+    parser.add_argument("--port", type=int, default=0, help="Localhost port for --serve (default: 0 for auto free port).")
+    parser.add_argument("--inbox", help="Optional comment inbox JSON path for --serve (defaults outside target repo).")
+    parser.add_argument("--manuscript", help="Explicit relative path to active manuscript (overrides auto-detection).")
+    parser.add_argument("--baseline", help="Explicit relative path to comparison baseline manuscript.")
+    parser.add_argument("--fig-dir", dest="fig_dir", help="Explicit relative path to figure directory.")
+    parser.add_argument("--share", action="store_true", help="Sanitized shareable offline HTML (strips local paths, archive cmds & extra history).")
+    args = parser.parse_args(argv)
+
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        print(f"Error: directory not found: {root}", file=sys.stderr)
+        return 1
+
+    def _analyze(target_root: Path, skip_image_embed: bool = False) -> dict[str, Any]:
+        return analyze_project(
+            target_root,
+            manuscript_override=args.manuscript,
+            baseline_override=args.baseline,
+            fig_dir_override=args.fig_dir,
+            skip_image_embed=skip_image_embed,
+        )
+
+    # Validate explicit CLI overrides upfront instead of silently falling back
+    for flag_name, raw_val, expect_dir in (
+        ("--manuscript", args.manuscript, False),
+        ("--baseline", args.baseline, False),
+        ("--fig-dir", args.fig_dir, True),
+    ):
+        if raw_val:
+            resolved_ov = resolve_safe_in_root(root, raw_val)
+            ok = bool(resolved_ov and (resolved_ov.is_dir() if expect_dir else resolved_ov.is_file()))
+            if not ok:
+                print(f"Error: {flag_name} target not found inside project root: {raw_val}", file=sys.stderr)
+                return 2
+
+    if args.share and args.serve:
+        print("Error: --share cannot be combined with --serve.", file=sys.stderr)
+        return 2
+
+    if args.since_index and not args.index_only:
+        print("Error: --since-index requires --index-only.", file=sys.stderr)
+        return 2
+
+    if args.index_only:
+        if not args.json_out or args.out or args.serve or args.share or args.open:
+            print("Error: --index-only requires --json and excludes --out/--serve/--share/--open.", file=sys.stderr)
+            return 2
+        jp = Path(args.json_out).resolve()
+        if is_path_within(jp, root) or (jp.is_file() and jp.stat().st_nlink > 1):
+            print("Error: --json must stay outside target project directory.", file=sys.stderr)
+            return 2
+        meta = parse_writing_metadata(root)
+        _, prev, _, scores = pick_manuscripts(root, scan_directory(root), meta, args.manuscript, args.baseline)
+        index = {"schema": "scientific-project-viewer.index.v1",
+                 "project_id": compute_project_id(root), "scanned_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                 "active": scores,
+                 "baseline": {k: e.rel_path for k, e in prev.items()}, "word_index": meta["word_index"]}
+        if args.since_index:
+            previous = Path(args.since_index).resolve()
+            try:
+                if previous == jp or (jp.exists() and previous.samefile(jp)):
+                    raise ValueError("use a new output path to keep the previous index")
+                if previous.stat().st_size > 16 * 1024 * 1024:
+                    raise ValueError("index exceeds 16 MiB")
+                prior = json.loads(previous.read_text(encoding="utf-8"))
+                index["changes"] = compare_indexes(prior, index)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+                print(f"Error: --since-index: {exc}", file=sys.stderr)
+                return 2
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(str(jp))
+        return 0
+
+    if args.serve:
+        inbox = Path(args.inbox).resolve() if args.inbox else default_inbox_path(compute_project_id(root))
+        if is_path_within(inbox, root):
+            print(f"Error: --inbox must stay outside target project directory: {inbox}", file=sys.stderr)
+            return 2
+        template_path = Path(__file__).resolve().parent.parent / "templates" / "workbench.html"
+        live_state = LiveWorkbenchState(
+            root=root,
+            inbox_path=inbox,
+            skip_dirs=SKIP_DIRS,
+            analyze_fn=_analyze,
+            payload_fn=build_workbench_payload,
+            template_path=template_path,
+            diff_fn=compute_arbitrary_diff_payload,
+        )
+        live_state.asset_fn = render_asset_bytes
+        return run_live_server(live_state, port=args.port, open_browser=args.open)
+
+    out_path = Path(args.out).resolve() if args.out else default_output_path(root)
+    if is_path_within(out_path, root):
+        print(f"Error: --out must stay outside target project directory: {out_path}", file=sys.stderr)
+        return 2
+
+    jp: Path | None = None
+    if args.json_out:
+        jp = Path(args.json_out).resolve()
+        if is_path_within(jp, root):
+            print(f"Error: --json must stay outside target project directory: {jp}", file=sys.stderr)
+            return 2
+        if os.path.normcase(str(jp)) == os.path.normcase(str(out_path)):
+            print("Error: --out and --json must not point to the same file.", file=sys.stderr)
+            return 2
+
+    model = _analyze(root)
+    html_text = render_html_document(model, share_mode=args.share)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html_text, encoding="utf-8")
+
+    if jp is not None:
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        summary_data = serialize_summary(model)
+        if args.share:
+            summary_data = {
+                "schema": summary_data["schema"],
+                "project_id": summary_data["project_id"],
+                "project_name": summary_data["project_name"],
+                "venue": summary_data["venue"],
+                "version_tag": summary_data["version_tag"],
+                "share_mode": True,
+                "active_manuscripts": summary_data["active_manuscripts"],
+                "figures": [{"label": f["label"], "previewable": f["previewable"]} for f in summary_data["figures"]],
+                "diffs": summary_data["diffs"],
+            }
+        jp.write_text(json.dumps(summary_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(str(out_path))
+    if args.open:
+        webbrowser.open(out_path.as_uri())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,104 @@
+"""命令行入口：python -m paper_review_desk <命令>"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import webbrowser
+from pathlib import Path
+from urllib.parse import unquote
+
+from . import __version__
+
+
+def pictures(path) -> dict[str, bytes]:
+    """Markdown 引用的本地图片，按相对位置读取。"""
+    from . import markdown
+    from .library import is_markdown
+    from .ooxml import MAX_IMAGE
+    found = {}
+    if is_markdown(path.name):
+        for src in markdown.sources(markdown.decode(path.read_bytes())):
+            place = path.parent / unquote(src.split('?')[0].split('#')[0])
+            if '://' not in src and place.is_file() and place.stat().st_size <= MAX_IMAGE:
+                found[src] = place.read_bytes()
+            else:
+                print(f'{path.name}：找不到图片 {src}', file=sys.stderr)
+    return found
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog='paper-review-desk', description='论文审稿台')
+    parser.add_argument('--version', action='version', version=__version__)
+    parser.add_argument('--library', type=Path, default=Path(os.environ.get('PAPER_REVIEW_DESK', '~/.paper-review-desk')),
+                        help='稿件库目录（默认 ~/.paper-review-desk）')
+    commands = parser.add_subparsers(dest='command')
+    serve = commands.add_parser('serve', help='启动网站（默认命令）')
+    serve.add_argument('--port', type=int, default=18765)
+    serve.add_argument('--open', action='store_true', help='启动后打开浏览器')
+    serve.add_argument('--no-token', action='store_true', help='不要求口令；仅限只有你使用的电脑')
+    serve.add_argument('--allow-host', action='append', default=[], metavar='域名', help='经隧道或反向代理访问时使用的域名，可重复')
+    take = commands.add_parser('import', help='导入 Word 或 Markdown：第一份为正文，其余为补充文件')
+    take.add_argument('files', nargs='+', type=Path)
+    take.add_argument('--title', default='')
+    link = commands.add_parser('link', help='登记已有的版本目录，文件留在原处')
+    link.add_argument('--title', required=True)
+    link.add_argument('--main', nargs=2, type=Path, required=True, metavar=('目录', '批注文件'))
+    link.add_argument('--supplement', nargs=3, action='append', default=[], metavar=('名称', '目录', '批注文件'))
+    workdir = commands.add_parser('workdir', help='查看或设置工作路径；新增的文件会存到那里')
+    workdir.add_argument('folder', nargs='?', help='文件夹的路径，不存在时新建')
+    workdir.add_argument('--reset', action='store_true', help='恢复为稿件库目录')
+    commands.add_parser('list', help='列出论文')
+    comments = commands.add_parser('comments', help='输出交给 AI 的改稿说明和待处理批注')
+    comments.add_argument('paper', help='论文编号，见 list')
+    comments.add_argument('--all', action='store_true', help='包括已处理的')
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+
+    from .library import Library, NotFound
+    library = Library(args.library)
+    try:
+        if args.command == 'import':
+            paper = None
+            for number, path in enumerate(args.files):
+                role = 'supplement' if number else 'main'
+                paper, item, version = library.store(path.read_bytes(), role, path.name, paper.id if paper else '', title=args.title,
+                                                     name=path.stem if number else '', images=pictures(path))
+                print(f'{paper.id}  {item.name}  {version}')
+        elif args.command == 'link':
+            paper = library.link(args.title, tuple(args.main), [(name, Path(root), Path(inbox)) for name, root, inbox in args.supplement])
+            print(paper.id)
+        elif args.command == 'workdir':
+            if args.reset or args.folder:
+                library.set_workdir('' if args.reset else str(Path(args.folder).expanduser().absolute()), create=True)
+            print(library.workdir or f'未设置，文件存放在 {library.papers}')
+        elif args.command == 'list':
+            for paper in library.all():
+                print(paper.id, paper.title, '，'.join(item.name for item in paper.documents), sep='\t')
+        elif args.command == 'comments':
+            from .brief import text
+            print(text(library.paper(args.paper), args.all)[0])
+        else:
+            from .server import create
+            port = getattr(args, 'port', 18765)
+            token = None if getattr(args, 'no_token', False) else library.token()
+            with create(library, port, token, {name.lower() for name in getattr(args, 'allow_host', [])}) as server:
+                url = f'http://127.0.0.1:{server.server_port}/' + (f'login?token={token}' if token else '')
+                print(f'论文审稿台 {__version__}\n稿件库：{library.home}\n打开：{url}', flush=True)
+                if getattr(args, 'open', False):
+                    webbrowser.open(url)
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    print()
+    except NotFound:
+        print('没有找到该论文', file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as error:
+        print(f'失败：{error}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

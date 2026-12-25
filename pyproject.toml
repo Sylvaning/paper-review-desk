@@ -1,0 +1,19 @@
+[build-system]
+requires = ["flit_core>=3.12,<5"]
+build-backend = "flit_core.buildapi"
+
+[project]
+name = "paper-review-desk"
+dynamic = ["version"]
+description = "在论文稿件上写批注，让 AI 按批注改，再逐处核对 / Comment on a manuscript, let AI revise it, check every change"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE.md"]
+keywords = ["docx", "word", "markdown", "manuscript", "review", "ai", "annotation", "diff"]
+
+[project.scripts]
+paper-review-desk = "paper_review_desk.__main__:main"
+
+[tool.flit.module]
+name = "paper_review_desk"

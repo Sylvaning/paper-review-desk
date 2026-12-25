@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>论文审稿台</title>
+<script src="/static/theme.js?{{TAG}}"></script>
+<link rel="stylesheet" href="/static/themes.css?{{TAG}}"><link rel="stylesheet" href="/static/home.css?{{TAG}}">
+</head>
+<body>
+<header class="bar"><a class="brand" href="/">论文审稿台</a>
+<button type="button" id="theme" class="icon" title="主题" aria-label="选择主题"><i data-lucide="palette"></i></button>
+<button type="button" id="add"><i data-lucide="file-up"></i>导入论文</button>
+<button type="button" id="new"><i data-lucide="square-pen"></i>新写论文</button></header>
+<main>
+<section id="welcome" hidden>
+<div class="lead"><h1>在稿子上写批注，<br>让 AI 按批注改</h1>
+<p>选中文字，写下意见，交给 AI。<br>改动另存为新版，每一处都能核对。</p>
+<div class="ways"><button type="button" class="primary" id="example"><i data-lucide="play"></i>用示例走一遍</button><button type="button" id="first-import"><i data-lucide="file-up"></i>导入我的论文</button><button type="button" id="first-new">从零开始写</button></div>
+<p class="note">支持 Word 和 Markdown，也可以把文件或文件夹拖进来。稿件保存在运行本网站的电脑上，交给 AI 修改时才会发给你选的 AI 服务。</p></div>
+<figure class="sheet" aria-label="示意：一处批注和 AI 的改动"><h2>1 引言</h2>
+<p>树模型可以加入天气，但在早晚高峰误差较大。本文方法在工作日的<span class="mark"><del>效果显著</del><ins>误差为 12.0 次/小时，比树模型低 26%</ins></span>，数据说明见补充文件1。</p>
+<p class="rest">站点的需求随时间和天气变化，运营方需要提前调度车辆。</p>
+<figcaption>“效果显著”太空，改成具体数字。<span>已处理</span></figcaption></figure>
+</section>
+<div id="papers" aria-live="polite"><p class="empty">正在读取…</p></div>
+<div class="place" id="place" hidden><span id="place-name"></span><code id="place-path"></code><button type="button" id="place-set">设置</button></div>
+</main>
+<div class="dropping" aria-hidden="true">松开鼠标即可导入</div>
+<input type="file" id="files" accept=".docx,.md,.markdown,image/*" multiple hidden>
+<input type="file" id="folder" webkitdirectory hidden>
+<dialog id="importer" aria-labelledby="import-title"><form method="dialog">
+<h2 id="import-title">导入文件</h2>
+<label>放入<select id="target"></select></label>
+<label id="title-row">论文名称<input id="title" maxlength="80" autocomplete="off"></label>
+<div class="scroll"><table class="files"><tbody></tbody></table></div>
+<label><input type="checkbox" id="notes" checked>同时导入 Word 中已有的批注</label>
+<p class="note" id="import-note" role="status"></p>
+<div class="foot"><button type="button" id="cancel">取消</button><button type="submit" class="primary" id="start">开始导入</button></div>
+</form></dialog>
+<dialog id="starter" aria-labelledby="starter-title"><form method="dialog"><h2 id="starter-title">新写论文</h2>
+<label>题目<input id="new-title" maxlength="80" autocomplete="off" required></label>
+<label id="new-author-row">作者<input id="new-author" maxlength="80" autocomplete="off" placeholder="可以以后再填"></label>
+<label id="new-kind-row">模板<select id="new-kind"><option value="zh">中文研究论文</option><option value="en">英文研究论文</option><option value="blank">空白</option></select></label>
+<p class="note">用 Markdown 写作，右侧实时预览；每次存为新版时自动生成 Word。</p><p class="note problem" id="new-note" role="status"></p>
+<div class="foot"><button type="button" id="new-no">取消</button><button type="submit" class="primary">开始写作</button></div></form></dialog>
+<dialog id="workdir" aria-labelledby="workdir-title"><form method="dialog"><h2 id="workdir-title">设置工作路径</h2>
+<p class="note">以后新导入、新写的论文和导出的文件都自动存到这个文件夹，每篇论文一个子文件夹。已有论文留在原处。这是运行本网站的电脑上的文件夹。</p>
+<label>路径<input id="workdir-path" autocomplete="off" spellcheck="false" required></label>
+<div class="folders" id="workdir-list" aria-label="下级文件夹"></div>
+<p class="note" id="workdir-note" role="status"></p>
+<div class="foot"><button type="button" id="workdir-reset">恢复默认</button><button type="button" id="workdir-no">取消</button><button type="submit" class="primary" id="workdir-yes">设为工作路径</button></div></form></dialog>
+<dialog id="ask" aria-labelledby="ask-title"><form method="dialog"><h2 id="ask-title"></h2><p class="note" id="ask-text"></p><input id="ask-input" style="width:100%" maxlength="80" autocomplete="off">
+<div class="foot"><button type="button" id="ask-no">取消</button><button type="submit" class="primary" id="ask-yes">确定</button></div></form></dialog>
+<script src="/static/vendor/lucide/lucide.min.js"></script><script src="/static/notice.js?{{TAG}}"></script><script src="/static/home.js?{{TAG}}"></script>
+</body></html>

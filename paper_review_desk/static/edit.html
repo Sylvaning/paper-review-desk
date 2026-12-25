@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{TITLE}} · {{NAME}} · 修订</title>
+<script src="/static/theme.js?{{TAG}}"></script><link rel="stylesheet" href="/static/themes.css?{{TAG}}">
+<style>
+body{margin:0;background:var(--bg-app);color:var(--ink);font:14px 'PingFang SC','Microsoft YaHei',sans-serif}
+header,nav,a,button,strong{display:flex;align-items:center;gap:8px}
+header,nav{flex-wrap:wrap;background:var(--bg-paper);padding:10px 4%;border-bottom:1px solid var(--line)}
+header{position:sticky;top:0;z-index:1}strong{font: bold 19px Georgia;color:var(--accent);margin-right:auto}
+button,a,select{font:inherit;border:1px solid var(--line);border-radius:5px;background:var(--bg-paper);padding:8px 10px;text-decoration:none;color:inherit;cursor:pointer}
+svg{width:17px;height:17px}button{background:var(--accent-fill);color:var(--on-accent)}button:disabled{opacity:.5;cursor:default}a:hover{background:var(--bg-subtle)}
+output{margin-right:auto;color:var(--amber)}main{background:var(--bg-paper);max-width:760px;margin:24px auto;padding:42px 6%;box-shadow:0 2px 9px #16282010;font:17px/1.95 Georgia,'Songti SC',SimSun,serif;overflow-wrap:anywhere}
+p{white-space:pre-wrap;position:relative;margin:0 0 16px}p:first-child{font-size:24px;font-weight:bold;line-height:1.6}
+p:before{content:attr(data-no);white-space:nowrap;position:absolute;right:102%;color:var(--ink-3);font:12px/32px monospace}
+span[contenteditable]{outline:none}span[contenteditable]:hover,span:focus{background:var(--accent-soft)}span:empty{display:inline-block;min-width:10px;min-height:1em;border-bottom:1px solid var(--accent)}
+.changed{background:var(--mark)}small{color:var(--ink-3);background:var(--bg-subtle)}
+@media(max-width:700px){main{margin:0;padding:24px 16px 24px 38px}strong{font-size:15px}nav,header{padding:8px;font-size:12px}a,button,select{padding:7px}output{width:100%}}
+</style>
+<header><strong><i data-lucide="book-open"></i>{{TITLE}} · {{NAME}}</strong><a href="./"><i data-lucide="messages-square"></i>审阅批注</a><button id="save" disabled><i data-lucide="save"></i>保存新版</button></header>
+<nav><output id="note">正在载入…</output><select aria-label="下载版本" id="version"></select><a id="word"><i data-lucide="download"></i>Word</a><a id="offline"><i data-lucide="file-code"></i>离线审阅</a></nav>
+<main></main><script src="/static/vendor/lucide/lucide.min.js"></script><script src="/static/notice.js?{{TAG}}"></script><script src="/static/count.js?{{TAG}}"></script>
+<script>
+window.lucide?.createIcons();
+const [save,note,version,word,offline,article]=['#save','#note','#version','#word','#offline','main'].map(selector=>document.querySelector(selector));
+let base,busy=false;
+const edits=new Map(),status=deskStatus();
+status.drop('section');
+function countAll(){status.count('total',[...article.children].map(node=>node.textContent).join('\n'),'含参考文献')}
+document.addEventListener('selectionchange',()=>{const chosen=getSelection();status.count('selection',article.contains(chosen.anchorNode)?chosen.toString():'')});
+function links(){word.href='word/'+encodeURIComponent(version.value);offline.href='offline/'+encodeURIComponent(version.value)}
+version.onchange=links;
+function statusLine(){
+ save.disabled=busy||!edits.size;
+ note.textContent=base.slice(-10,-5)+' · '+(edits.size?`${edits.size} 处未保存`:'已保存');
+}
+async function load(){
+ const response=await fetch('paper');
+ if(!response.ok)throw Error('稿件加载失败，请刷新');
+ const {files,rows,saved}=await response.json();
+ base=files.at(-1);
+ version.replaceChildren(...files.reverse().map(name=>new Option(name.slice(-10,-5),name)));
+ links();
+ article.replaceChildren(...rows.map((parts,index)=>{
+  const paragraph=document.createElement('p');paragraph.dataset.no=index+1;
+  for(const [key,text] of parts){
+   const part=document.createElement(key?'span':'small');part.textContent=text;
+   if(key){
+    part.contentEditable='plaintext-only';
+    part.onbeforeinput=event=>{if(['insertParagraph','insertLineBreak','insertFromDrop'].includes(event.inputType))event.preventDefault()};
+    part.oninput=()=>{
+     const value=part.textContent.replace(/[\r\n\t]+/g,' ');
+     if(value!==part.textContent)part.textContent=value;
+     if(value===text)edits.delete(key);else edits.set(key,value);
+     part.classList.toggle('changed',edits.has(key));statusLine();countAll();
+    };
+   }
+   paragraph.append(part);
+  }
+  return paragraph;
+ }));
+ edits.clear();statusLine();countAll();status.text('updated',deskTime(saved),base);
+}
+save.onclick=async()=>{
+ busy=true;article.inert=true;save.disabled=true;note.textContent='保存中…';
+ try{
+  const result=await fetch('save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base,edits:Object.fromEntries(edits)})});
+  if(!result.ok)throw Error((await result.json().catch(()=>({}))).error||'保存失败，请检查连接');
+  const {path}=await result.json();
+  await load();
+  deskToast('已保存 '+base.slice(-10,-5),{path});
+ }catch(error){note.textContent=error.message;deskToast('没有保存：'+error.message,{bad:true})}
+ finally{busy=false;article.inert=false;save.disabled=!edits.size}
+};
+window.onbeforeunload=event=>{if(edits.size){event.preventDefault();event.returnValue=''}};
+window.onkeydown=event=>{if((event.ctrlKey||event.metaKey)&&event.key==='s'){event.preventDefault();save.click()}};
+load().catch(error=>note.textContent=error.message);
+</script></html>

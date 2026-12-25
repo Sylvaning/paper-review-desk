@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{TITLE}} · {{NAME}} · 写作</title>
+<script src="/static/theme.js?{{TAG}}"></script>
+<link rel="stylesheet" href="/static/vendor/katex/katex.min.css"><link rel="stylesheet" href="/static/themes.css?{{TAG}}"><link rel="stylesheet" href="/static/home.css?{{TAG}}"><link rel="stylesheet" href="/static/write.css?{{TAG}}">
+</head><body>
+<header class="bar"><a class="button icon" href="/papers" title="全部论文" aria-label="返回全部论文"><i data-lucide="house"></i></a><h1>{{TITLE}} · {{NAME}}</h1>
+<output id="note" role="status">正在载入…</output>
+<button type="button" id="discard" hidden>放弃草稿</button>
+<button type="button" id="theme" class="icon" title="主题" aria-label="选择主题"><i data-lucide="palette"></i></button>
+<a class="button" href="./"><i data-lucide="messages-square"></i>审阅</a>
+<button type="button" class="primary" id="publish" disabled><i data-lucide="save"></i>存为新版</button></header>
+<nav id="tools" aria-label="格式"></nav>
+<main><textarea id="text" spellcheck="false" aria-label="Markdown 正文" disabled></textarea><article id="view" aria-label="预览"></article></main>
+<input type="file" id="picture" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+<script src="/static/vendor/katex/katex.min.js"></script><script src="/static/vendor/lucide/lucide.min.js"></script>
+<script src="/static/notice.js?{{TAG}}"></script><script src="/static/count.js?{{TAG}}"></script><script src="/static/write.js?{{TAG}}"></script>
+</body></html>

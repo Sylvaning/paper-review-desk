@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.venv/
+.DS_Store
+
+# 稿件、批注和口令不进仓库
+*.docx
+*.pdf
+token
+inbox/
+papers/
+.trash/

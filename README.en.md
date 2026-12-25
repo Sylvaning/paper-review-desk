@@ -1,0 +1,71 @@
+# Paper Review Desk
+
+[中文](README.md)
+
+Comment on a manuscript, let an AI tool revise it accordingly, then check every change. Works with Word and Markdown and runs on
+your own machine. The interface is currently in Chinese only.
+
+![Tracked changes and per-comment results after an AI revision](docs/result.png)
+
+1. **Comment** on text, figures or tables in the browser.
+2. **Hand over to AI**: pick the comments and the tool. The result is saved as a new version; old versions never change.
+3. **Check**: the page switches to tracked changes. Every comment gets a result and a reason. Requests that lack evidence or
+   contradict the manuscript's own data are flagged or declined instead of being made up.
+
+- Needs only the Python 3.10+ standard library. No Word installation is required.
+- Manuscripts, comments and versions are plain local files. Text is sent to the AI service you choose only when you ask for a revision.
+
+## Quick start
+
+```bash
+python3 -m paper_review_desk serve --open
+```
+
+Or `pip install .`, then `paper-review-desk serve --open`. On the first visit, the example button opens a fictional paper with a short tour. You can also drop files or a whole folder onto the page.
+
+## Features
+
+- Import `.docx` and `.md` files as a new paper, a new version or supplements, including existing Word comments.
+- Choose a folder: the main text, supplements and their versions are matched automatically, and files already imported are skipped.
+- Write a new paper in Markdown with live preview, autosaved drafts, formulas, tables and images. Every saved version also
+  produces a Word file.
+- A working folder on the machine running the server: new papers and exports are saved there, and each save shows a notice
+  with the file's location.
+- A small panel in the lower left shows word counts for the paper, the current section and the selection, and the last update.
+  It can be hidden.
+- Any number of supplementary files, with hover previews for references such as "Fig. S1".
+- Comments on text, paragraphs, sections, figures, figure regions, tables or the whole paper, each of which can be resolved,
+  declined or reopened.
+- Comparison of any two versions, covering text, figures and tables.
+- Text edits in the browser, saved as a new version with formatting preserved.
+- Export to Word with native comments, an offline page, a combined comment list, or a full backup.
+- Pre-submission checks for numbering, citations, abbreviations and leftover placeholders.
+- Seven themes, or follow the system setting.
+
+## Revising with AI
+
+Install and sign in to [Claude Code](https://code.claude.com/docs) or [Codex](https://github.com/openai/codex) on the machine running
+the server; the page finds them automatically, and usage counts towards your own account. The tool never touches your files. It
+receives the text and comments and returns a list of replacements, which are checked against the original before a new version is
+written. Replacements that do not match are dropped and reported. Always review the result.
+
+To use another tool, set `PAPER_REVIEW_DESK_AI` to a command that reads the prompt from standard input and writes JSON to standard
+output. Alternatively, copy the prompt, or open the paper's folder in any AI tool that can edit files and ask it to follow
+`待处理批注.md`.
+
+## Security
+
+The server listens on `127.0.0.1` only and asks for a token by default. It is a single-user tool without accounts or HTTPS,
+so do not expose it to the internet. For a remote server, use `ssh -L 18765:127.0.0.1:18765 host`.
+
+## Tests
+
+```bash
+python3 -m unittest
+```
+
+## License
+
+MIT. The review interface builds on
+[scientific-project-viewer](https://github.com/deathcats4/scientific-project-viewer). See [NOTICE.md](NOTICE.md) for all
+third-party components.
