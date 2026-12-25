@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-**你来当导师，AI 来改论文，不用再来回复制粘贴。** [在线介绍和演示](https://sylvaning.github.io/paper-review-desk/)
+**你来当导师，AI 来改论文，不用再来回复制粘贴。** [在线介绍和演示](https://sylvaning.github.io/paper-review-desk/) · [演示视频](https://sylvaning.github.io/paper-review-desk/#video)
 
 平时让 AI 改论文，往往是这样：发现一处不对，把论文发给 AI，打字说明要改哪里，再把它的回答复制回去替换。改十处就来回十趟，自己成了中间人，AI 也不知道这些数字是从哪个项目来的。
 
