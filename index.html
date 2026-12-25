@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>论文审稿台：让 AI 改论文，不用再来回复制粘贴</title>
+<meta name="description" content="让 AI 改论文，不用再把段落复制来复制去。在 Word 或 Markdown 稿件上写批注，AI 对照你的项目修改并写回原位，你逐处核对。免费开源，在自己的电脑上运行。">
+<link rel="canonical" href="https://sylvaning.github.io/paper-review-desk/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="论文审稿台">
+<meta property="og:description" content="让 AI 改论文，不用再来回复制粘贴。在稿子上写批注，AI 改好写回原位，每一处都能核对。">
+<meta property="og:url" content="https://sylvaning.github.io/paper-review-desk/">
+<meta property="og:image" content="https://sylvaning.github.io/paper-review-desk/result.png">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231f3a5f'/%3E%3Cpath d='M8 10h16M8 16h10' stroke='%23fff' stroke-width='2.5'/%3E%3Cpath d='M8 23h16' stroke='%23ff8a80' stroke-width='3'/%3E%3C/svg%3E">
+<style>
+:root {
+  color-scheme: light;
+  --desk: #e4eaee; --paper: #fff; --ink: #17212b; --soft: #4b5a68; --line: #c9d3da;
+  --navy: #1f3a5f; --red: #ab2620; --red-bg: #fbe9e7; --green: #0b6547; --green-bg: #e2f3ea; --amber: #865200; --amber-bg: #fdf0d5;
+  --sans: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
+  --serif: "Times New Roman", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", SimSun, serif;
+  --mono: ui-monospace, SFMono-Regular, Consolas, "Noto Sans Mono CJK SC", monospace;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.75 var(--sans); -webkit-text-size-adjust: 100%; }
+.wrap { width: min(1120px, 100% - 40px); margin-inline: auto; }
+a { color: var(--navy); text-underline-offset: 3px; }
+:focus-visible { outline: 3px solid var(--navy); outline-offset: 3px; border-radius: 3px; }
+h1, h2, h3, p, ul, dl, dd, figure { margin: 0; }
+h2 { max-width: 20em; font-size: clamp(25px, 3.4vw, 34px); line-height: 1.35; font-weight: 700; text-wrap: balance; }
+code { font: .92em/1.5 var(--mono); }
+.button { display: inline-flex; align-items: center; min-height: 46px; padding: 0 22px; border: 1px solid var(--navy); border-radius: 6px; background: transparent; color: var(--navy); font: 600 16px/1 var(--sans); text-decoration: none; cursor: pointer; }
+.button.primary { background: var(--navy); color: #fff; }
+.button:hover { background: #17304f; border-color: #17304f; color: #fff; }
+.button:disabled { opacity: .55; cursor: default; }
+
+.top { background: var(--desk); padding-bottom: 72px; }
+.bar { display: flex; align-items: center; gap: 26px; min-height: 68px; }
+.bar strong { margin-right: auto; font-size: 18px; }
+.bar a { font-size: 15px; text-decoration: none; }
+.bar a:hover { text-decoration: underline; }
+.lead { padding: 54px 0 44px; }
+h1 { font-size: clamp(34px, 6vw, 62px); line-height: 1.22; letter-spacing: -.01em; font-weight: 800; }
+.lead p { max-width: 36em; margin-top: 20px; color: var(--soft); font-size: 18px; }
+.lead .terms { margin-top: 16px; font-size: 15px; }
+.acts { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
+
+/* 可以点的演示稿 */
+.sheet { background: var(--paper); box-shadow: 0 1px 2px #17212b22, 0 22px 48px -18px #17212b40; }
+.tools { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; padding: 14px 32px; border-bottom: 1px solid var(--line); background: var(--paper); }
+.tools output { color: var(--soft); font-size: 14.5px; }
+.tools .button { min-height: 40px; padding: 0 18px; font-size: 15px; }
+.views { display: inline-flex; margin-left: auto; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.views button { min-height: 38px; padding: 0 14px; border: 0; background: none; color: var(--soft); font: 14.5px/1 var(--sans); cursor: pointer; }
+.views button + button { border-left: 1px solid var(--line); }
+.views button[aria-pressed="true"] { background: var(--desk); color: var(--navy); font-weight: 700; }
+.views button:focus-visible { outline-offset: -3px; }
+.text { display: grid; grid-template-columns: minmax(0, 1fr) 330px; padding: 34px 32px 38px; column-gap: 40px; font-family: var(--serif); }
+.text h3 { grid-column: 1; margin: 22px 0 6px; font: 700 19px/1.5 var(--sans); }
+.text h3:first-child { margin-top: 0; }
+.text .para { grid-column: 1; font-size: 18px; line-height: 1.95; text-align: justify; }
+.text table { width: 100%; margin-top: 14px; border-collapse: collapse; border-block: 2px solid var(--ink); font-size: 16px; line-height: 1.5; }
+.text th { border-bottom: 1px solid var(--ink); font-weight: 700; }
+.text :is(th, td) { padding: 6px 10px; text-align: right; font-variant-numeric: tabular-nums; }
+.text :is(th, td):first-child { text-align: left; }
+.text caption { padding-bottom: 6px; font-size: 15.5px; text-align: center; }
+.quote { border-bottom: 2px solid var(--red); }
+ins, del { padding: 1px 0; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+ins { background: var(--green-bg); color: var(--green); text-decoration: none; }
+del { background: var(--red-bg); color: var(--red); }
+.note { grid-column: 2; align-self: start; padding: 2px 0 2px 16px; border-left: 2px solid var(--red); font: 15px/1.65 var(--sans); }
+.note p { color: var(--red); }
+.note div { margin-top: 8px; color: var(--soft); font-size: 14px; }
+.note b { display: table; margin-bottom: 3px; padding: 1px 8px; border-radius: 4px; font-size: 13px; }
+.note .done { background: var(--green-bg); color: var(--green); }
+.note .ask { background: var(--amber-bg); color: var(--amber); }
+.note .no { background: var(--red-bg); color: var(--red); }
+.old ins, .new del, .para.wait ins { display: none; }
+:is(.old, .para.wait) :is(del, ins), .new ins { background: none; color: inherit; text-decoration: none; }
+.note.wait div { display: none; }
+.note.busy::after { content: "正在处理…"; display: block; margin-top: 6px; color: var(--soft); font-size: 14px; }
+.fresh div { animation: show .45s ease-out; }
+@keyframes show { from { opacity: 0; transform: translateX(8px); } }
+.source { margin-top: 16px; color: var(--soft); font-size: 14.5px; }
+
+section { padding: 84px 0 0; }
+.whole { display: inline-block; }
+.say { max-width: 40em; margin-top: 14px; color: var(--soft); font-size: 17px; }
+.trace { width: 100%; margin-top: 34px; border-collapse: collapse; }
+.trace :is(th, td) { padding: 15px 20px 15px 0; border-top: 1px solid var(--line); text-align: left; vertical-align: top; }
+.trace thead :is(th, td) { padding-block: 0 10px; border: 0; color: var(--soft); font-size: 14.5px; font-weight: 400; }
+.trace td:first-child { font: 18px/1.7 var(--serif); }
+.trace td:last-child { width: 40%; }
+.trace .none td:last-child { color: var(--amber); }
+.pair th[scope="row"] { width: 9em; font-weight: 700; }
+.pair tbody td { width: auto; font: inherit; }
+.pair tbody td:nth-child(2) { color: var(--soft); }
+.pair td:last-child { width: 42%; }
+.pair thead th:last-child, .pair tbody td:last-child { color: var(--navy); }
+.pair tbody td:last-child { font-weight: 600; }
+.shot { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 48px; align-items: start; margin-top: 44px; }
+.shot h3 { font-size: 20px; line-height: 1.5; }
+.shot p { margin-top: 8px; color: var(--soft); }
+.shot img { display: block; width: 100%; height: auto; border: 1px solid var(--line); }
+.more { columns: 2; column-gap: 64px; margin-top: 34px; }
+.more div { break-inside: avoid; padding-bottom: 20px; }
+.more dt { font-weight: 700; }
+.more dd { color: var(--soft); }
+.keep { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 56px; margin-top: 34px; }
+pre { margin: 0; padding: 24px 26px; overflow-x: auto; background: var(--desk); font: 14.5px/1.9 var(--mono); }
+.keep ul { padding-left: 1.2em; color: var(--soft); }
+.keep li + li { margin-top: 12px; }
+.keep strong { color: var(--ink); }
+.steps { margin: 34px 0 0; padding: 0; list-style: none; counter-reset: step; }
+.steps li { counter-increment: step; display: grid; grid-template-columns: 44px minmax(0, 1fr); padding: 20px 0; border-top: 1px solid var(--line); }
+.steps li::before { content: counter(step); color: var(--navy); font-size: 24px; line-height: 1.2; font-weight: 700; }
+.steps strong { display: block; }
+.steps p, .steps dd { color: var(--soft); }
+.steps dl { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 6px 12px; margin-top: 8px; }
+.steps dt { font-weight: 600; }
+.steps .button { margin-top: 12px; }
+details { border-top: 1px solid var(--line); }
+details:last-of-type { border-bottom: 1px solid var(--line); }
+summary { padding: 17px 0; font-weight: 600; cursor: pointer; }
+details p { max-width: 46em; padding-bottom: 20px; color: var(--soft); }
+.asks { margin-top: 30px; }
+footer { margin-top: 90px; padding: 34px 0 44px; background: var(--desk); color: var(--soft); font-size: 14.5px; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 26px; }
+footer span { margin-right: auto; }
+
+@media (max-width: 860px) {
+  .text { display: block; padding: 24px 20px 28px; }
+  .note { margin: 14px 0 26px; }
+  .tools { padding: 12px 20px; }
+  .views { margin-left: 0; }
+  .shot, .keep { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+  .more { columns: 1; }
+  section { padding-top: 64px; }
+}
+@media (max-width: 560px) {
+  .bar { gap: 18px; }
+  .bar .wide { display: none; }
+  .lead { padding: 34px 0 32px; }
+  .top { padding-bottom: 48px; }
+  .trace thead { display: none; }
+  .trace :is(tr, td) { display: block; width: auto !important; }
+  .trace tr { padding: 14px 0; border-top: 1px solid var(--line); }
+  .trace :is(td, th[scope="row"]) { padding: 0; border: 0; }
+  .pair td:nth-child(2)::before { content: "聊天窗口："; }
+  .pair td:last-child::before { content: "审稿台："; }
+  .text .para { text-align: left; }
+  pre { padding: 18px; font-size: 13px; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .fresh div { animation: none; } }
+</style>
+</head>
+<body>
+<div class="top">
+<header class="wrap bar"><strong>论文审稿台</strong><a class="wide" href="#why">解决什么问题</a><a class="wide" href="#project">对照项目</a><a class="wide" href="#files">文件与隐私</a><a href="#start">开始使用</a><a href="https://github.com/Sylvaning/paper-review-desk">GitHub</a></header>
+<main class="wrap">
+<div class="lead">
+<h1>让 AI 改论文，<br>不用再来回复制粘贴</h1>
+<p>看到不对的地方，直接在稿子上写意见。AI 读整篇稿件，也查你项目里的代码和结果，改好后写回原位，存成新版。你只管提意见和核对。</p>
+<div class="acts"><a class="button primary" href="#start">下载使用</a><a class="button" href="#demo">先看它怎么改</a></div>
+<p class="terms">免费开源，支持 Word 和 Markdown，在你自己的电脑上运行。</p>
+</div>
+
+<div class="sheet" id="demo">
+<div class="tools"><button type="button" class="button primary" id="run" hidden>交给 AI 修改</button><output id="state">4 条批注：2 条已处理，1 条待确认，1 条不采纳</output>
+<div class="views" id="views" role="group" aria-label="显示方式" hidden><button type="button" data-view="old">原稿</button><button type="button" data-view="" aria-pressed="true">修订痕</button><button type="button" data-view="new">新版</button></div></div>
+<div class="text" id="text">
+<h3>摘要</h3>
+<p class="para"><del><span class="quote">共享单车是城市出行的重要组成部分</span>，近年来受到了越来越多的关注。站点的需求随时间和天气变化，运营方需要提前调度车辆。</del><ins>本文提出的结合日周期和天气的共享单车小时需求预测方法，总体平均绝对误差为 12.1 次/小时，低于历史平均法的 21.4 和树模型（GBT）的 14.8。分工作日和周末看，该方法在工作日的误差低于 GBT（12.0 对 16.2），在周末则略高（12.4 对 11.3）。</ins>本文是演示用的虚构稿件，数字均非真实结果。<del>文中提出一种结合日周期和天气的预测方法，并在三类对照中进行了比较，结果表明该方法的效果显著，具有良好的应用前景。</del></p>
+<aside class="note"><p>摘要太长，压缩到三句以内，先写结果，去掉“应用前景”这类空话。</p><div><b class="done">已处理</b>摘要压缩为三句，首句先写结果，数字取自表1。周末误差高于 GBT 一并写明。</div></aside>
+<h3>1 引言</h3>
+<p class="para">本文方法在高峰时段的<span class="quote">效果显著</span>，数据说明见补充文件1 表S1。</p>
+<aside class="note"><p>“效果显著”太空，改成具体数字。</p><div><b class="ask">待确认</b>稿件只有工作日、周末和全部的误差（表1），没有高峰时段的误差，无法填入具体数字，故未改。</div></aside>
+<h3>2.2 训练</h3>
+<p class="para">数据<ins>按日期先后划</ins><span class="quote">分为训练集、验证集和测试集</span><ins>，三者互不重叠，分别为 252 天（70%）、36 天（10%）和 72 天（20%），见补充文件1 表S1</ins>。参数由验证集选择。</p>
+<aside class="note"><p>写清三个集合的比例和划分方式。</p><div><b class="done">已处理</b>依据补充文件1 的 S1 节和表S1，补写了划分方式、三个集合的天数和占比。</div></aside>
+<h3>3 结果</h3>
+<div class="para"><span class="quote">三种方法的误差见图2和表1。</span>
+<table><caption>表1 三种方法的平均绝对误差（次/小时）</caption><thead><tr><th>方法</th><th>工作日</th><th>周末</th><th>全部</th></tr></thead><tbody><tr><td>历史平均</td><td>22.6</td><td>18.4</td><td>21.4</td></tr><tr><td>GBT</td><td>16.2</td><td>11.3</td><td>14.8</td></tr><tr><td>本文方法</td><td>12.0</td><td>12.4</td><td>12.1</td></tr></tbody></table></div>
+<aside class="note"><p>这里加一句：本文方法在所有情况下都优于 GBT。</p><div><b class="no">不采纳</b>与表1矛盾：周末本文方法的误差为 12.4 次/小时，高于 GBT 的 11.3，故未加。</div></aside>
+</div></div>
+<p class="source">稿件是虚构的。改动和说明来自 Claude Code 的一次实际运行，用时 20 秒，这里节选了部分段落，说明有删节。</p>
+</main></div>
+
+<section id="why"><div class="wrap">
+<h2>一稿一稿改，<span class="whole">麻烦的是你夹在中间</span></h2>
+<p class="say">发现一处不对，把论文发给 AI，打字说明要改哪里，再把它的回答复制回去替换。改十处就来回十趟，它还不知道这些数字是从哪个项目来的。</p>
+<table class="trace pair"><thead><tr><td></td><th scope="col">在聊天窗口里改</th><th scope="col">用论文审稿台</th></tr></thead><tbody>
+<tr><th scope="row">说明改哪里</th><td>复制段落，再描述它在哪、上下文是什么</td><td>在原文上写批注，位置随批注一起交给 AI</td></tr>
+<tr><th scope="row">把改动放回去</th><td>复制回答，自己找到原处替换，再调格式</td><td>自动写回原位，存成新版，保留 Word 原有格式</td></tr>
+<tr><th scope="row">核对改了什么</th><td>两份稿子对着看</td><td>修订痕逐处标出，每条意见都有结果和理由</td></tr>
+<tr><th scope="row">对照项目</th><td>自己翻代码和结果，再贴给它</td><td>AI 到关联的项目里查，写明出自哪个文件</td></tr>
+<tr><th scope="row">改下一稿</th><td>重新发全文，重新交代一遍</td><td>接着写批注，没处理完的意见还在，旧版也都在</td></tr>
+</tbody></table>
+</div></section>
+
+<section id="project"><div class="wrap">
+<h2>论文里的数字，让 AI 去项目里查</h2>
+<p class="say">把论文和存放代码、配置、结果的文件夹关联起来，AI 会先查证再动笔。改旧稿可以，从空白模板写初稿也可以。它只能读，不能改你的项目。</p>
+<table class="trace"><thead><tr><th scope="col">初稿里的句子</th><th scope="col">依据</th></tr></thead><tbody>
+<tr><td>隐藏层维度为 64，得到序列的编码向量</td><td><code>model.py</code></td></tr>
+<tr><td>学习率为 0.001，批大小为 128，训练 60 轮</td><td><code>configs/train.json</code></td></tr>
+<tr><td>本文方法的 MAE 和 RMSE 分别为 12.0 和 18.8</td><td><code>results/final.csv</code>，没有误用旧结果 <code>old.csv</code></td></tr>
+<tr class="none"><td>数据来源、优化器、对比方法的参数</td><td>项目里没有，正文不写，列出来请作者补充</td></tr>
+</tbody></table>
+<p class="source">来自一次虚构项目的实际运行，由 Claude Code 完成。AI 不查文献，缺引用的地方会标出来，由你补上。</p>
+</div></section>
+
+<section><div class="wrap">
+<h2>不用 AI 也能改，每一版都能比</h2>
+<div class="shot"><div><h3>点一下就能改</h3><p>点“自己修改”，再点文字、标题或单元格直接改，也可以加段、删段。改完几处一起存为新版，没处理的批注会跟到新版。</p></div><img src="amend.webp" width="768" height="400" loading="lazy" alt="在审阅页上直接修改一段文字"></div>
+<div class="shot"><div><h3>每张表、每幅图都有履历</h3><p>按表、按图列出每一版改了什么，任选两版对比。表格重新编号后，仍能认出是同一张。</p></div><img src="tables.webp" width="1100" height="330" loading="lazy" alt="表格演进页面，标出两版之间变化的单元格"></div>
+</div></section>
+
+<section><div class="wrap">
+<h2>从导入到投稿前</h2>
+<dl class="more">
+<div><dt>导入现有稿件</dt><dd>拖入 Word 或 Markdown，Word 里已有的批注也能带进来。也可以选一个文件夹，自动分出正文、补充文件和各个版本。</dd></div>
+<div><dt>多份补充文件</dt><dd>数量不限。正文里的“图S1”“表S2”可以悬停预览，点一下就跳过去。</dd></div>
+<div><dt>新写论文</dt><dd>用 Markdown 写作，右边实时预览。支持公式、表格和图片，每次存新版都会生成 Word。</dd></div>
+<div><dt>投稿前检查</dt><dd>查图表编号是否连续、有没有被引用，还查参考文献、缩写和遗留的“待补充”。</dd></div>
+<div><dt>导出</dt><dd>带批注的 Word、可离线打开的网页、批注清单，或整篇备份。</dd></div>
+<div><dt>看着舒服</dt><dd>七套主题，包括米黄、豆沙绿、夜黑和高对比度。左下角显示全文、章节和选中文字的字数。</dd></div>
+</dl></div></section>
+
+<section id="files"><div class="wrap">
+<h2>稿件留在你的电脑上</h2>
+<div class="keep">
+<pre>论文审稿台/
+  我的论文/
+    正文/        我的论文_v0001.docx
+                 我的论文_v0002.docx
+    补充文件1/
+    批注/
+    导出/</pre>
+<ul>
+<li><strong>都是普通文件。</strong>不用这个工具，也能直接用 Word 打开。每次保存都是新文件，不覆盖旧版。</li>
+<li><strong>只在你点“修改”时发送。</strong>稿件文字、所选批注和 AI 查看过的项目内容，会发给你选的 AI 服务，不经过本项目的任何服务器。</li>
+<li><strong>可以设限。</strong>关联项目时，能指定哪些文件夹不给看、哪些词发送前要隐去，例如受访者的姓名。</li>
+</ul></div></div></section>
+
+<section id="start"><div class="wrap">
+<h2>开始使用</h2>
+<ol class="steps">
+<li><div><strong>安装 Python 3.10 或更新的版本</strong><p>从 <a href="https://www.python.org/downloads/">python.org</a> 下载。Windows 安装时勾选“Add python.exe to PATH”。不需要安装其他组件。</p></div></li>
+<li><div><strong>下载并解压</strong><p>放在任意位置都可以。</p><a class="button primary" href="https://github.com/Sylvaning/paper-review-desk/archive/refs/heads/main.zip">下载 ZIP</a></div></li>
+<li><div><strong>启动，浏览器会自动打开</strong><dl><dt>Windows</dt><dd>双击 <code>start-windows.bat</code></dd><dt>macOS</dt><dd>双击 <code>start-mac.command</code>。如果被拦截，到“系统设置 → 隐私与安全性”里点“仍要打开”</dd><dt>Linux</dt><dd>运行 <code>./start.sh</code></dd></dl></div></li>
+<li><div><strong>选一个 AI</strong><p>填 DeepSeek、通义千问、Kimi、智谱等服务的 API 密钥，或使用这台电脑上已登录的 Claude Code、Codex。只写批注、自己修改和比较版本时，不需要 AI。</p></div></li>
+</ol></div></section>
+
+<section><div class="wrap">
+<h2>常见问题</h2>
+<div class="asks">
+<details><summary>要花钱吗？</summary><p>软件免费，采用 MIT 许可证。使用 AI 产生的费用由对应的服务商收取，用量计入你自己的账户。</p></details>
+<details><summary>AI 改错了怎么办？</summary><p>旧版一直保留，不满意就继续批注再改一轮，或者自己改回来。AI 可能出错，请逐处核对后再使用。</p></details>
+<details><summary>能多人一起用吗？</summary><p>它是单人工具，没有账号和权限管理，建议每人各装一份。可以导出带批注的 Word 或离线网页发给合作者。</p></details>
+<details><summary>有哪些限制？</summary><p>AI 不能改图片，也不能在 Word 稿里新增段落。Word 稿的公式和图片要在 Word 里改。网页显示的是内容结构，不还原 Word 的分页。Windows 和 macOS 的启动文件还没有在真机上测试。界面目前只有中文。</p></details>
+<details><summary>遇到问题去哪里反馈？</summary><p>在 <a href="https://github.com/Sylvaning/paper-review-desk/issues">GitHub Issues</a> 提交。请不要附上未发表的稿件。</p></details>
+</div></div></section>
+
+<footer><div class="wrap"><span>论文审稿台，MIT 许可证</span><a href="https://github.com/Sylvaning/paper-review-desk">源代码</a><a href="https://github.com/Sylvaning/paper-review-desk#readme">使用说明</a><a href="https://github.com/Sylvaning/paper-review-desk/blob/main/README.en.md" lang="en">English</a></div></footer>
+<script>
+// 没有脚本时直接显示改完的样子；有脚本时从批注开始，点按钮后逐条处理
+(() => {
+  const run = document.getElementById('run'), views = document.getElementById('views'), state = document.getElementById('state'), text = document.getElementById('text');
+  const notes = [...text.querySelectorAll('.note')], paras = [...text.querySelectorAll('.para')], finished = state.textContent;
+  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const pause = time => new Promise(done => setTimeout(done, calm ? 0 : time));
+  function show(view) {
+    text.classList.remove('old', 'new');
+    if (view) text.classList.add(view);
+    for (const button of views.children) button.setAttribute('aria-pressed', button.dataset.view === view);
+  }
+  function reset() {
+    show('');
+    [...notes, ...paras].forEach(node => { node.classList.add('wait'); node.classList.remove('fresh'); });
+    state.textContent = '4 条批注待处理';
+    run.textContent = '交给 AI 修改';
+    views.hidden = true;
+    run.hidden = false;
+  }
+  run.onclick = async () => {
+    if (!views.hidden) return reset();
+    run.disabled = true;
+    for (const [index, note] of notes.entries()) {
+      state.textContent = `正在处理第 ${index + 1} 条，共 4 条`;
+      note.classList.add('busy');
+      await pause(850);
+      note.classList.remove('busy', 'wait');
+      note.classList.add('fresh');
+      paras[index].classList.remove('wait');
+    }
+    run.disabled = false;
+    run.textContent = '重新演示';
+    state.textContent = finished;
+    views.hidden = false;
+  };
+  views.onclick = event => { const button = event.target.closest('button'); if (button) show(button.dataset.view); };
+  reset();
+})();
+</script>
+</body>
+</html>
