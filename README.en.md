@@ -2,7 +2,10 @@
 
 [中文](README.md)
 
-Comment on a manuscript, let an AI tool revise it accordingly, then check every change. You can also link the project that holds your
+**Revise papers with AI without copying text back and forth.** [Introduction and demo (Chinese)](https://sylvaning.github.io/paper-review-desk/)
+
+Revising in a chat window makes you the go-between: paste a passage, explain where it belongs, copy the answer back, fix the format, and
+repeat. Here you comment on the manuscript itself. The AI edits it in place and saves a new version, and you check every change. You can also link the project that holds your
 code and results and have the AI draft sections from it. Works with Word and Markdown and runs on your own machine. The interface is currently in Chinese only.
 
 ![Tracked changes and per-comment results after an AI revision](docs/result.png)

@@ -13,7 +13,8 @@ license-files = ["LICENSE", "NOTICE.md"]
 keywords = ["docx", "word", "markdown", "manuscript", "review", "ai", "annotation", "diff"]
 
 [project.urls]
-Homepage = "https://github.com/Sylvaning/paper-review-desk"
+Homepage = "https://sylvaning.github.io/paper-review-desk/"
+Repository = "https://github.com/Sylvaning/paper-review-desk"
 Issues = "https://github.com/Sylvaning/paper-review-desk/issues"
 
 [project.scripts]
