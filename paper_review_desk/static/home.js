@@ -159,50 +159,13 @@
     $('#place-path').textContent = $('#place-path').title = workdir.path || workdir.home;
     $('#place-set').textContent = workdir.path ? '更改' : '设置';
   }
-  $('#place-set').onclick = () => {
-    const dialog = $('#workdir'), input = $('#workdir-path'), list = $('#workdir-list'), hint = $('#workdir-note');
-    let shown = null, turn = 0;
-    const tell = (text, bad = false) => { hint.textContent = text; hint.classList.toggle('problem', bad); };
-    async function show(path) {
-      const mine = ++turn;
-      try {
-        const found = await call('/api/folders?' + new URLSearchParams({path}));
-        if (mine !== turn) return;
-        shown = found;
-        input.value = found.path;
-        const line = (name, picture, target) => make('button', {type: 'button', onclick: () => show(target)}, icon(picture), name);
-        const join = name => found.path.replace(/\/$/, '') + '/' + name;
-        list.replaceChildren(...(found.parent ? [line('上一级', 'CornerLeftUp', found.parent)] : []), ...found.folders.map(name => line(name, 'Folder', join(name))),
-          ...(found.more ? [make('p', {className: 'note', textContent: `还有 ${found.more} 个没有列出，可直接填写路径。`})] : []));
-        list.scrollTop = 0;
-        if (found.writable) tell('可点开下级文件夹，也可直接填写路径。填写的文件夹不存在时会新建。');
-        else tell('当前账户不能写入这个文件夹，请选其他位置。', true);
-        $('#workdir-yes').disabled = !found.writable;
-      } catch (error) { if (mine === turn) tell(error.message, true); }
-    }
-    input.oninput = () => { turn++; $('#workdir-yes').disabled = !input.value.trim(); tell('按“设为工作路径”确认；文件夹不存在时会先询问是否新建。'); };
-    async function save(path, create = false) {
-      try {
-        const reply = await send('/api/workdir', {path, create});
-        dialog.close();
-        await place();
-        deskToast(reply.path ? '已设置工作路径，以后新增的文件自动存到这里' : '已恢复默认，以后新增的文件存到稿件库目录', {path: reply.path || workdir.home});
-      } catch (error) {
-        if (!create && error.message.startsWith('文件夹不存在')) {
-          dialog.close();
-          if (await ask('新建这个文件夹？', path)) return save(path, true);
-          dialog.showModal();
-        } else { if (!dialog.open) dialog.showModal(); tell(error.message, true); }
-      }
-    }
-    dialog.querySelector('form').onsubmit = event => { event.preventDefault(); save(input.value.trim()); };
-    $('#workdir-no').onclick = () => dialog.close();
-    $('#workdir-reset').hidden = !workdir.path;
-    $('#workdir-reset').onclick = () => save('');
-    list.replaceChildren();
-    dialog.showModal();
-    show(workdir.missing ? '' : workdir.path);
-  };
+  $('#place-set').onclick = () => deskFolder({title: '设置工作路径', yes: '设为工作路径', reset: workdir.path ? '恢复默认' : '', writable: true, path: workdir.missing ? '' : workdir.path,
+    note: '以后新导入、新写的论文和导出的文件都自动存到这个文件夹，每篇论文一个子文件夹。已有论文留在原处。这是运行本网站的电脑上的文件夹。',
+    save: async (path, create) => {
+      const reply = await send('/api/workdir', {path, create});
+      await place();
+      deskToast(reply.path ? '已设置工作路径，以后新增的文件自动存到这里' : '已恢复默认，以后新增的文件存到稿件库目录', {path: reply.path || workdir.home});
+    }});
 
   // 新写
   function begin(paper) {

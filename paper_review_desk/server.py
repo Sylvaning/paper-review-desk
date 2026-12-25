@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from xml.etree.ElementTree import ParseError
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from . import __version__, brief, checks, engine, markdown, peer, revise, wordedit, wordread
+from . import __version__, brief, checks, engine, markdown, peer, revise, services, wordedit, wordread
 from .library import IDENTIFIER, MEDIA, Library, NotFound, Paper, is_markdown, trouble
 from .ooxml import MAX_FILE, MAX_IMAGE, DocxError
 from .wordstyle import formats, outline
@@ -134,7 +134,7 @@ class Workspace:
             tail = ('<script src="/static/vendor/katex/katex.min.js"></script><script src="/static/vendor/lucide/lucide.min.js"></script>'
                     f'<script>window.deskContext={script_json(context)};window.deskTitles={script_json(subheadings)};'
                     f'window.deskFormats={script_json(formats(history))};window.deskPreviews=').encode() \
-                + self.externalize(script_json(previews).encode()) + f';</script><script src="/static/notice.js?{tag}"></script><script src="/static/count.js?{tag}"></script><script src="/static/tour.js?{tag}"></script><script src="/static/desk.js?{tag}"></script><script src="/static/revise.js?{tag}"></script></body>'.encode()
+                + self.externalize(script_json(previews).encode()) + f';</script><script src="/static/notice.js?{tag}"></script><script src="/static/count.js?{tag}"></script><script src="/static/tour.js?{tag}"></script><script src="/static/desk.js?{tag}"></script><script src="/static/folder.js?{tag}"></script><script src="/static/services.js?{tag}"></script><script src="/static/revise.js?{tag}"></script></body>'.encode()
             text = text.replace(b'</head>', head.encode(), 1)
             place = text.rindex(b'</body>')
             text = text[:place] + tail + text[place + 7:]
@@ -369,6 +369,8 @@ class Desk(http.server.BaseHTTPRequestHandler):
                                    missing=bool(library.workdir and not library.workdir.is_dir())))
         if path == '/api/entrance':
             return self.reply(dict(value=library.setting('open')))
+        if path == '/api/services':
+            return self.reply(dict(services=services.public(library), presets=services.PRESETS))
         if path == '/api/folders':
             return self.reply(folders((parse_qs(urlsplit(self.path).query).get('path') or [''])[0], Path.home()))
         parts = [unquote(part) for part in path.split('/')]
@@ -463,11 +465,43 @@ class Desk(http.server.BaseHTTPRequestHandler):
         if rest == ['']:
             self.site.library.remember(last=f'{paper.id}/{document.id}')
 
+    def project(self, paper):
+        """论文关联的项目文件夹。"""
+        return dict(dict(path='', exclude='', hide=''), **(paper.record.get('project') or {}))
+
+    def set_project(self, paper, request):
+        path, exclude, hide = request.get('path'), request.get('exclude') or '', request.get('hide') or ''
+        if not all(isinstance(value, str) for value in (path, exclude, hide)):
+            raise Problem(400, '请求内容无效')
+        paper.set_project(path.strip(), exclude, hide)
+        self.site.brief(paper)
+        number, whole = paper.project().count() if path.strip() else (0, True)
+        self.reply(dict(self.project(paper), files=number, whole=whole))
+
+    def services(self, request):
+        """添加、测试和移除用密钥调用的 AI 服务。"""
+        library, action = self.site.library, request.get('action')
+        try:
+            if action == 'remove':
+                services.remove(library, str(request.get('id')))
+            else:
+                service = services.check(library, request)
+                if action == 'models':
+                    return self.reply(dict(models=services.models(service)))
+                if action != 'save':
+                    raise Problem(400, '未知操作')
+                services.test(service)
+                services.save(library, service)
+                library.remember(ai=service['id'])
+        except services.Failed as error:
+            raise Problem(409, str(error)) from None
+        self.reply(dict(services=services.public(library), presets=services.PRESETS))
+
     def revision(self, paper):
         """AI 改稿的状态，以及可选的工具。"""
-        job, found = self.site.jobs.get(paper.id), revise.tools()
+        job, found = self.site.jobs.get(paper.id), revise.tools() + services.tools(self.site.library)
         chosen = self.site.library.setting('ai')
-        return dict(job=job.status() if job else None, tools=[dict(id=item['id'], name=item['name']) for item in found],
+        return dict(job=job.status() if job else None, project=self.project(paper), tools=[dict(id=item['id'], name=item['name']) for item in found],
                     chosen=chosen if any(item['id'] == chosen for item in found) else found[0]['id'] if found else '')
 
     def revise(self, paper, request):
@@ -476,10 +510,10 @@ class Desk(http.server.BaseHTTPRequestHandler):
             if now and now.state == 'running':
                 now.cancel()
             return self.reply(self.revision(paper))
-        tool = next((item for item in revise.tools() if item['id'] == request.get('tool')), None)
+        tool = next((item for item in revise.tools() + services.tools(site.library) if item['id'] == request.get('tool')), None)
         comments = request.get('comments')
         if not tool:
-            raise Problem(409, '没有找到这个 AI 工具，请确认它已安装在运行本网站的电脑上')
+            raise Problem(409, '没有找到这个 AI 工具，请重新选择')
         if not isinstance(comments, list):
             raise Problem(400, '请求内容无效')
         with site.lock:
@@ -572,6 +606,8 @@ class Desk(http.server.BaseHTTPRequestHandler):
             return self.reply(dict(path=str(library.set_workdir(request.get('path'), bool(request.get('create'))) or '')))
         if path == '/api/entrance':
             return self.reply(dict(value=library.set_entrance(self.json_body().get('value'))))
+        if path == '/api/services':
+            return self.services(self.json_body())
         parts = path.split('/')
         if len(parts) < 4 or parts[1] != 'p':
             raise NotFound(path)
@@ -581,6 +617,8 @@ class Desk(http.server.BaseHTTPRequestHandler):
             return self.manage(paper, self.json_body())
         if rest == ['keep']:
             return self.keep(paper, None, self.json_body())
+        if rest == ['project']:
+            return self.set_project(paper, self.json_body())
         if rest == ['revise']:
             return self.revise(paper, self.json_body())
         document = paper.document(rest[0])

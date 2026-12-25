@@ -97,10 +97,6 @@ dialog label > input:not([type=checkbox]), dialog label > select { flex: 1; }
 .place span { flex: none; }
 .place button { flex: none; padding: 3px 10px; font-size: 12.5px; }
 .place.problem code { color: var(--del-ink); }
-#workdir .folders { height: min(300px, 38vh); margin: 10px 0; padding: 4px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--bg-rail); }
-#workdir .folders button { display: flex; justify-content: flex-start; width: 100%; border: 0; background: transparent; }
-#workdir .folders button:hover { background: var(--bg-subtle); }
-#workdir .foot #workdir-reset { margin-right: auto; }
 @media (max-width: 900px) { #welcome { grid-template-columns: 1fr; gap: 30px; } .sheet { padding: 26px 24px; } .sheet figcaption { position: static; width: auto; } }
 @media (max-width: 640px) { .paper .top { flex-wrap: wrap; } .paper .name { flex-basis: 100%; } .bar { flex-wrap: wrap; } }
 #opening { margin-top: 10px; }

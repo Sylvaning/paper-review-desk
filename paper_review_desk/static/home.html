@@ -44,13 +44,7 @@
 <label id="new-kind-row">模板<select id="new-kind"><option value="zh">中文研究论文</option><option value="en">英文研究论文</option><option value="blank">空白</option></select></label>
 <p class="note">用 Markdown 写作，右侧实时预览；每次存为新版时自动生成 Word。</p><p class="note problem" id="new-note" role="status"></p>
 <div class="foot"><button type="button" id="new-no">取消</button><button type="submit" class="primary">开始写作</button></div></form></dialog>
-<dialog id="workdir" aria-labelledby="workdir-title"><form method="dialog"><h2 id="workdir-title">设置工作路径</h2>
-<p class="note">以后新导入、新写的论文和导出的文件都自动存到这个文件夹，每篇论文一个子文件夹。已有论文留在原处。这是运行本网站的电脑上的文件夹。</p>
-<label>路径<input id="workdir-path" autocomplete="off" spellcheck="false" required></label>
-<div class="folders" id="workdir-list" aria-label="下级文件夹"></div>
-<p class="note" id="workdir-note" role="status"></p>
-<div class="foot"><button type="button" id="workdir-reset">恢复默认</button><button type="button" id="workdir-no">取消</button><button type="submit" class="primary" id="workdir-yes">设为工作路径</button></div></form></dialog>
 <dialog id="ask" aria-labelledby="ask-title"><form method="dialog"><h2 id="ask-title"></h2><p class="note" id="ask-text"></p><input id="ask-input" style="width:100%" maxlength="80" autocomplete="off">
 <div class="foot"><button type="button" id="ask-no">取消</button><button type="submit" class="primary" id="ask-yes">确定</button></div></form></dialog>
-<script src="/static/vendor/lucide/lucide.min.js"></script><script src="/static/notice.js?{{TAG}}"></script><script src="/static/home.js?{{TAG}}"></script>
+<script src="/static/vendor/lucide/lucide.min.js"></script><script src="/static/notice.js?{{TAG}}"></script><script src="/static/folder.js?{{TAG}}"></script><script src="/static/home.js?{{TAG}}"></script>
 </body></html>

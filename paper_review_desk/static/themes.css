@@ -120,3 +120,32 @@ html[data-theme="contrast"] {
 #desk-tour .next { border-color: var(--accent-fill); background: var(--accent-fill); color: var(--on-accent); font-weight: 600; }
 @media (prefers-reduced-motion: reduce) { #desk-tour .ring { transition: none; } }
 @media print { #desk-tour { display: none; } }
+
+/* 文件夹选择和 AI 服务，首页与审阅页共用 */
+.desk-dialog { width: min(600px, 94vw); max-height: 90vh; padding: 0; overflow: auto; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--bg-paper); color: var(--ink);
+  font: 14px/1.6 -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif; }
+.desk-dialog::backdrop { background: #0008; }
+.desk-dialog form { padding: 18px 20px; }
+.desk-dialog h2 { margin: 0 0 10px; font-size: 17px; }
+.desk-dialog .note { margin: 6px 0; color: var(--ink-2); font-size: 13px; }
+.desk-dialog .note.problem { color: var(--del-ink); }
+.desk-dialog label { display: flex; align-items: center; gap: 10px; margin: 10px 0; }
+.desk-dialog label > span { flex: 0 0 4.4em; }
+.desk-dialog input { flex: 1; min-width: 0; padding: 6px 9px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--bg-paper); color: var(--ink); font: inherit; }
+.desk-dialog button { display: inline-flex; align-items: center; gap: 6px; padding: 6px 13px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--bg-paper); color: var(--ink); font: inherit; cursor: pointer; }
+.desk-dialog button:hover { background: var(--bg-subtle); }
+.desk-dialog button.primary { border-color: var(--accent-fill); background: var(--accent-fill); color: var(--on-accent); font-weight: 600; }
+.desk-dialog button:disabled { opacity: .55; cursor: default; }
+.desk-dialog svg { width: 16px; height: 16px; flex: none; }
+.desk-dialog a { color: var(--accent); font-size: 13px; }
+.desk-dialog [hidden] { display: none; }
+.desk-dialog .foot { display: flex; justify-content: flex-end; gap: 9px; margin-top: 16px; }
+.desk-dialog .foot > :first-child { margin-right: auto; }
+.desk-dialog .folders { height: min(240px, 32vh); margin: 10px 0; padding: 4px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--bg-rail); }
+.desk-dialog .folders button { display: flex; width: 100%; padding: 5px 8px; border: 0; background: transparent; }
+.desk-dialog .folders button:hover { background: var(--bg-subtle); }
+.desk-dialog .rows > div { display: flex; align-items: center; gap: 9px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+.desk-dialog .rows span { flex: 1; min-width: 0; overflow: hidden; color: var(--ink-2); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.desk-dialog .rows button { padding: 2px 10px; font-size: 13px; }
+.desk-dialog .brands { display: flex; flex-wrap: wrap; gap: 7px; margin: 14px 0 4px; }
+.desk-dialog .brands [aria-pressed=true] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }

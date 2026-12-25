@@ -95,7 +95,14 @@ def text(paper: Paper, everything: bool = False) -> tuple[str, int]:
         return f'{title}\n\n当前没有{"" if everything else "待处理的"}批注，不需要改稿。\n', 0
     example = json.dumps(dict(event_id=f'evt-{version}-01', event_type='comment_result', date=dt.date.today().isoformat(), actor='agent',
                               comment_id='方括号中的批注编号', to_version=version, resolution='applied', why='一句话说明怎样改的'), ensure_ascii=False)
-    return '\n'.join([title, '', '请按下面的批注修改论文。', '', RULES.replace('{example}', example), *body]).rstrip() + '\n', number
+    project, about = paper.record.get('project') or {}, []
+    if project.get('path'):
+        about = ['## 论文所依据的项目', '', f'项目文件夹：`{project["path"]}`。批注涉及数据、参数、方法细节或结果时，先在其中核实，再改稿，并在 `why` 中写明依据的文件。只读取，不要修改项目中的任何文件。', '']
+        if project.get('exclude'):
+            about += [f'不要查看：{one_line(project["exclude"])}', '']
+        if project.get('hide'):
+            about += ['作者设置了需要隐去的词（例如姓名）。新版、处理记录和回答中都不要写出项目里的个人姓名。', '']
+    return '\n'.join([title, '', '请按下面的批注修改论文。', '', RULES.replace('{example}', example), *about, *body]).rstrip() + '\n', number
 
 
 def folder(paper: Paper) -> Path:

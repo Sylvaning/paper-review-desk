@@ -368,6 +368,30 @@ class Paper:
         """这篇论文在工作路径中的目录；还没有时为 None。"""
         return Path(self.record['folder']) if self.record.get('folder') else None
 
+    def project(self):
+        """论文所依据的项目，供 AI 改稿时只读查看；没有关联时为 None。"""
+        from .project import Project
+        found = self.record.get('project') or {}
+        if not found.get('path'):
+            return None
+        if not Path(found['path']).is_dir():
+            raise ValueError(f'找不到关联的项目文件夹：{found["path"]}。请重新选择，或取消关联')
+        return Project(found['path'], found.get('exclude', ''), self.library.home, found.get('hide', ''))
+
+    def set_project(self, path: str, exclude: str = '', hide: str = '') -> None:
+        with self.library.lock:
+            if not path:
+                self.record.pop('project', None)
+            else:
+                folder = Path(path).expanduser()
+                if not folder.is_absolute() or not folder.is_dir():
+                    raise ValueError('项目文件夹不存在')
+                folder = folder.resolve()
+                if folder in (Path(folder.anchor), Path.home()):
+                    raise ValueError('范围太大，请选择项目自己的文件夹')
+                self.record['project'] = dict(path=str(folder), exclude=exclude.strip()[:4000], hide=hide.strip()[:4000])
+            self.save()
+
     def make_folder(self) -> Path | None:
         """取得工作路径中的论文目录，需要时新建；没有设置工作路径时返回 None。"""
         with self.library.lock:
@@ -475,6 +499,7 @@ class Paper:
         output = BytesIO()
         record = json.loads(json.dumps(self.record))
         record.pop('folder', None)
+        record.pop('project', None)
         with self.library.lock, zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
             for item, copy in zip(self.documents, record['documents']):
                 copy['root'], copy['inbox'] = f'documents/{item.id}', f'inbox/{item.id}.json'

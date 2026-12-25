@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import http.client
+import http.server
 import json
 import os
 import re
@@ -19,7 +20,7 @@ from xml.dom.minidom import parseString
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from paper_review_desk import checks, engine, markdown, ooxml, peer, revise, texmath, wordedit, wordread, wordstyle
+from paper_review_desk import checks, engine, markdown, ooxml, peer, project, revise, services, texmath, wordedit, wordread, wordstyle
 from paper_review_desk.library import Library, NotFound
 from paper_review_desk.ooxml import validate
 from paper_review_desk.server import create
@@ -673,6 +674,195 @@ sys.stdout.buffer.write(('说明\\n```json\\n' + json.dumps(dict(edits=edits, re
         flag.touch()
         self.assertIn('更新的版本', self.finish(paper)['message'])
         self.assertEqual((len(main.versions()), len(main.pending())), (2, 4))
+
+
+class FakeService(http.server.BaseHTTPRequestHandler):
+    """代替联网的 AI 服务，行为由测试通过 server 上的属性指定。"""
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, value, mime='application/json', **headers):
+        body = value if isinstance(value, bytes) else json.dumps(value).encode()
+        self.send_response(status)
+        for name, content in {'Content-Type': mime, 'Content-Length': str(len(body)), **headers}.items():
+            self.send_header(name, content)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply(200, dict(data=[dict(id='big'), dict(id='small')]))
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.calls.append((self.path, dict(self.headers), body))
+        if self.headers.get('Authorization') != 'Bearer sk-right-0001':
+            return self.reply(401, dict(error=dict(message='bad key ' + self.headers.get('Authorization', ''))))
+        if self.server.redirect:
+            return self.reply(302, b'', Location=self.server.redirect)
+        if self.server.plain and 'response_format' in body:
+            return self.reply(400, dict(error=dict(message='response_format is not supported')))
+        if '连接测试' in body['messages'][0]['content']:
+            return self.reply(200, dict(choices=[dict(message=dict(content='{"ok": true}'), finish_reason='stop')]))
+        if self.server.wait.wait(30) and self.server.answers:
+            text = self.server.answers.pop(0)(body['messages'])
+            parts = [dict(choices=[dict(delta=dict(content=text[at:at + 7]))]) for at in range(0, len(text), 7)] + [dict(choices=[dict(delta={}, finish_reason=self.server.end)])]
+            self.reply(200, b': keep-alive\n\n' + b''.join(b'data: ' + json.dumps(part).encode() + b'\n\n' for part in parts) + b'data: [DONE]\n\n', 'text/event-stream')
+
+
+class ServiceTest(ReviseTest):
+    def setUp(self):
+        super().setUp()
+        self.ai = http.server.ThreadingHTTPServer(('127.0.0.1', 0), FakeService)
+        self.ai.calls, self.ai.answers, self.ai.end, self.ai.redirect, self.ai.plain, self.ai.wait = [], [], 'stop', '', False, threading.Event()
+        self.ai.wait.set()
+        self.ai.daemon_threads = True
+        threading.Thread(target=self.ai.serve_forever, kwargs=dict(poll_interval=.02), daemon=True).start()
+        self.addCleanup(self.ai.server_close)
+        self.addCleanup(self.ai.shutdown)
+        self.form = dict(action='save', name='假服务', url=f'http://127.0.0.1:{self.ai.server_port}/v1/chat/completions', key='sk-right-0001', model='big')
+
+    # 父类的测试不重复运行
+    test_opens_on_the_paper = test_markdown = test_word = test_nothing_is_saved_when_it_fails = None
+
+    def add(self):
+        return self.call('/api/services', self.form)['services'][0]['id']
+
+    def ask(self, paper, notes, service):
+        self.call(f'/p/{paper}/revise', dict(tool=service, comments=notes))
+        return self.finish(paper)
+
+    def test_key_is_checked_and_kept_private(self):
+        self.assertEqual(self.call('/api/services')['services'], [])
+        self.assertIn('密钥不正确', self.call('/api/services', self.form | dict(key='sk-wrong-9999'), status=409)['error'])
+        self.assertNotIn('sk-wrong', self.call('/api/services', self.form | dict(key='sk-wrong-9999'), status=409)['error'])
+        self.assertEqual(self.call('/api/services')['services'], [])
+        for url in ('http://example.com/v1', 'ftp://127.0.0.1/', 'example.com', ''):
+            self.call('/api/services', self.form | dict(url=url), status=409)
+        self.assertEqual(self.call('/api/services', self.form | dict(action='models'))['models'], ['big', 'small'])
+        identifier = self.add()
+        shown = json.dumps(self.call('/api/services'), ensure_ascii=False)
+        self.assertNotIn('sk-right', shown)
+        self.assertIn('0001', shown)
+        path = self.library.home / 'services.json'
+        if os.name != 'nt':
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        paper, _ = self.example()
+        self.assertNotIn(b'sk-right', self.library.paper(paper).backup())
+        self.assertEqual(self.call(f'/p/{paper}/revise')['chosen'], identifier)
+        # 换了地址就要重填密钥，避免把密钥发到别处
+        self.call('/api/services', dict(self.form, id=identifier, key='', url='https://example.com/v1'), status=409)
+        self.call('/api/services', dict(action='remove', id=identifier))
+        self.assertEqual(self.call('/api/services')['services'], [])
+
+    def test_key_is_not_sent_after_a_redirect(self):
+        service = services._records(self.library)[0] if self.add() else None
+        self.ai.redirect = f'http://127.0.0.1:{self.ai.server_port}/elsewhere'
+        with self.assertRaises(services.Failed):
+            services.chat(service, [dict(role='user', content='x')])
+        self.assertFalse(any('elsewhere' in path for path, *_ in self.ai.calls))
+
+    def test_revise(self):
+        self.ai.plain = True  # 不支持指定 JSON 格式的服务
+        paper, notes = self.example()
+        old = '本文方法在高峰时段的效果显著'
+        final = lambda messages: json.dumps(dict(edits=[dict(comment_id=notes[1], document='main', old=old, new='误差降低 26%')],
+                                                 results=[dict(comment_id=notes[1], resolution='applied', why='已改')]), ensure_ascii=False)
+        service = self.add()
+        self.ai.answers = [final]
+        self.assertEqual(self.ask(paper, [notes[1]], service)['counts'], dict(applied=1))
+        self.assertEqual(len(self.library.paper(paper).main.versions()), 2)
+        self.ai.answers, self.ai.end = [final], 'length'
+        self.assertIn('截断', self.ask(paper, [notes[0]], service)['message'])
+        # 服务迟迟不回答时也能立即取消
+        self.ai.wait.clear()
+        self.call(f'/p/{paper}/revise', dict(tool=service, comments=[notes[0]]))
+        begin = time.time()
+        self.call(f'/p/{paper}/revise', dict(action='cancel'))
+        self.assertIn('已取消', self.finish(paper)['message'])
+        self.assertLess(time.time() - begin, 5)
+        self.ai.wait.set()
+
+    def make_project(self):
+        root = self.folder / 'project'
+        for name, text in {'README.md': '# 训练代码', 'configs/train.json': '{"lr": 0.003}', 'results/test.csv': 'mae\n12.1', 'data/names.csv': '某患者',
+                           '.env': 'KEY=1', 'my_password.txt': 'x', 'src/a.py': 'lr = 1'}.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text, encoding='utf-8')
+        return root
+
+    def test_revise_with_project(self):
+        root, (paper, notes) = self.make_project(), self.example()
+        found = self.call(f'/p/{paper}/project', dict(path=str(root), exclude='data，*.key'))
+        self.assertEqual((found['files'], found['whole']), (4, True))
+        self.call(f'/p/{paper}/project', dict(path=str(root / 'none')), status=409)
+        self.call(f'/p/{paper}/project', dict(path=os.path.abspath(os.sep)), status=409)
+        self.assertIn(str(root.resolve()), self.call(f'/p/{paper}/brief')['text'])
+        look = lambda messages: json.dumps(dict(edits=[], results=[], requests=[
+            dict(action='search', path='', query='lr', start=1), dict(action='read', path='configs/train.json', query='', start=1), dict(action='read', path='data/names.csv', query='', start=1)]))
+        def final(messages):
+            self.assertIn('results/', messages[0]['content'])
+            self.assertNotIn('names.csv', messages[0]['content'])
+            self.assertEqual([message['role'] for message in messages], ['user', 'assistant', 'user'])
+            self.assertIn('0.003', messages[2]['content'])
+            self.assertNotIn('某患者', messages[2]['content'])
+            return json.dumps(dict(edits=[], results=[dict(comment_id=notes[0], resolution='rejected', why='见 configs/train.json')], requests=[]))
+        self.ai.answers = [look, final]
+        job = self.ask(paper, [notes[0]], self.add())
+        self.assertEqual((job['state'], job['round'], job['seen']), ('done', 1, ['configs/train.json']), job)
+        # 一直只看不改时停下
+        self.ai.answers = [look] * 20
+        self.assertIn('多轮', self.ask(paper, [notes[1]], self.call('/api/services')['services'][0]['id'])['message'])
+        # 命令行工具用同样的方式查看
+        self.script.write_text("""import json, re, sys
+text = sys.stdin.buffer.read().decode('utf-8')
+note = re.findall(r'^## (cmt-\\S+)', text, re.M)[0]
+if '"lr": 0.003' in text:
+    print(json.dumps(dict(edits=[], results=[dict(comment_id=note, resolution='rejected', why='x')], requests=[])))
+else:
+    print(json.dumps(dict(edits=[], results=[], requests=[dict(action='read', path='configs/train.json', query='', start=1)])))
+""", encoding='utf-8')
+        self.begin(paper, [notes[1]])
+        self.assertEqual(self.finish(paper)['counts'], dict(rejected=1))
+        self.assertNotIn(str(root).encode(), ZipFile(BytesIO(self.library.paper(paper).backup())).read(f'{paper}/paper.json'))
+        self.call(f'/p/{paper}/project', dict(path=''))
+        self.assertIsNone(self.library.paper(paper).project())
+
+    def test_project_boundaries(self):
+        root = self.make_project()
+        (self.folder / 'outside.txt').write_text('机密', encoding='utf-8')
+        (root / 'big.txt').write_text('\n'.join(f'第 {number} 行' for number in range(1000)), encoding='utf-8')
+        found = project.Project(root, 'data', root / 'src')
+        for name in ('../outside.txt', str(self.folder / 'outside.txt'), '.env', 'my_password.txt', 'data/names.csv', 'data', 'src/a.py', 'none'):
+            with self.assertRaises(ValueError, msg=name):
+                found.read(name)
+        if os.name != 'nt':
+            (root / 'link.txt').symlink_to(self.folder / 'outside.txt')
+            (root / 'names.txt').symlink_to(root / 'data/names.csv')
+            for name in ('link.txt', 'names.txt'):
+                with self.assertRaises(ValueError):
+                    found.read(name)
+        self.assertEqual(re.sub('（.*?）', '', found.list()), 'configs/\nresults/\nbig.txt\nREADME.md')
+        for word in ('机密', '某患者', 'KEY', 'lr = 1'):
+            self.assertEqual(found.search(word), '没有找到')
+        self.assertIn('configs/train.json:1:', found.search('LR'))
+        self.assertIn('文件名匹配：results/test.csv', found.search(r'test\.csv'))
+        self.assertIn('第 401–800 行，共 1000 行', found.read('big.txt', 401))
+        # 要隐去的词不分大小写；文件名含有时整个文件都不提供
+        (root / 'zhangsan.csv').write_text('1', encoding='utf-8')
+        (root / 'cases.txt').write_text('ZhangSan 0.9\n李四 0.8\ncase3 0.7', encoding='utf-8')
+        masked = project.Project(root, '', None, 'zhangsan，李四')
+        shown = masked.answer(dict(action='read', path='cases.txt', start=1)) + masked.answer(dict(action='search', query='0.9')) + masked.answer(dict(action='search', query='zhangsan')) \
+            + masked.answer(dict(action='list', path='')) + masked.overview()
+        self.assertNotRegex(shown.lower(), 'zhangsan|李四')
+        self.assertIn('case3 0.7', shown)
+        with self.assertRaises(ValueError):
+            masked.read('zhangsan.csv')
+        (root / 'long.txt').write_text('a' * 50000, encoding='utf-8')
+        begin = time.time()
+        for query in ('(a+)+b', '(a|a)*b', 'a*a*a*b', '[', '.*.*b'):
+            found.search(query)
+        self.assertLess(time.time() - begin, 4)
 
 
 class MarkdownTest(Folder):

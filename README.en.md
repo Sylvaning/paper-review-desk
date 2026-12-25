@@ -44,10 +44,16 @@ Or `pip install .`, then `paper-review-desk serve --open`. On the first visit, t
 
 ## Revising with AI
 
-Install and sign in to [Claude Code](https://code.claude.com/docs) or [Codex](https://github.com/openai/codex) on the machine running
-the server; the page finds them automatically, and usage counts towards your own account. The tool never touches your files. It
-receives the text and comments and returns a list of replacements, which are checked against the original before a new version is
-written. Replacements that do not match are dropped and reported. Always review the result.
+Either add an API key (DeepSeek, Qwen, Kimi, GLM, or any OpenAI-compatible service, including a local Ollama) in the revision dialog,
+or install and sign in to [Claude Code](https://code.claude.com/docs) or [Codex](https://github.com/openai/codex) on the machine
+running the server. Keys are stored only in the library's `services.json`. The AI never touches your files. It receives the text and
+comments and returns a list of replacements, which are checked against the original before a new version is written. Replacements
+that do not match are dropped and reported. Always review the result.
+
+If the paper is based on a project, run the server where the project lives and link its folder. The AI can then list, search and read
+files there before revising, and cites the files it relied on. Access is read-only and limited to that folder. Whatever it reads is
+sent to the AI service you chose, so exclude confidential folders and list names that must be masked. Hidden and key files are
+never provided. Text and Word files are supported; Excel, PDF and images are not.
 
 To use another tool, set `PAPER_REVIEW_DESK_AI` to a command that reads the prompt from standard input and writes JSON to standard
 output. Alternatively, copy the prompt, or open the paper's folder in any AI tool that can edit files and ask it to follow
