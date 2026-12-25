@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from xml.etree.ElementTree import ParseError
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from . import __version__, amend, brief, checks, engine, markdown, peer, revise, services, wordedit, wordread
+from . import __version__, amend, brief, checks, desktop, engine, markdown, peer, revise, services, wordedit, wordread
 from .library import IDENTIFIER, MEDIA, Library, NotFound, Paper, is_markdown, trouble
 from .ooxml import MAX_FILE, MAX_IMAGE, DocxError
 from .wordstyle import formats, outline
@@ -366,7 +366,7 @@ class Desk(http.server.BaseHTTPRequestHandler):
             return self.reply(papers)
         if path == '/api/workdir':
             return self.reply(dict(path=str(library.workdir or ''), home=str(library.papers),
-                                   missing=bool(library.workdir and not library.workdir.is_dir())))
+                                   missing=bool(library.workdir and not library.workdir.is_dir()), screen=desktop.screen()))
         if path == '/api/entrance':
             return self.reply(dict(value=library.setting('open')))
         if path == '/api/services':
@@ -606,6 +606,12 @@ class Desk(http.server.BaseHTTPRequestHandler):
         if path == '/api/workdir':
             request = self.json_body()
             return self.reply(dict(path=str(library.set_workdir(request.get('path'), bool(request.get('create'))) or '')))
+        if path == '/api/reveal':
+            # 只打开网站自己的文件夹，不接受任意路径
+            identifier = self.json_body().get('paper')
+            paper = library.paper(str(identifier)) if identifier else None
+            desktop.reveal(paper.place() if paper else library.workdir or library.papers)
+            return self.reply({})
         if path == '/api/entrance':
             return self.reply(dict(value=library.set_entrance(self.json_body().get('value'))))
         if path == '/api/services':

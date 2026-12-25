@@ -17,11 +17,17 @@ your own machine. The interface is currently in Chinese only.
 
 ## Quick start
 
-```bash
-python3 -m paper_review_desk serve --open
-```
+1. Install [Python](https://www.python.org/downloads/) 3.10 or later. On Windows, tick "Add python.exe to PATH".
+2. Choose Code → Download ZIP on this page and unzip it anywhere.
+3. Double-click `start-windows.bat` (Windows) or `start-mac.command` (macOS), or run `./start.sh` (Linux).
+   If macOS refuses to open it, allow it under System Settings → Privacy & Security.
 
-Or `pip install .`, then `paper-review-desk serve --open`. On the first visit, the example button opens a fictional paper with a short tour. You can also drop files or a whole folder onto the page.
+The browser opens by itself. Drop your paper onto the page, or try the example first. Keep the launcher window open while you work.
+From a terminal, run `python3 -m paper_review_desk`, or `pip install .` and then `paper-review-desk`.
+
+Your original files are never touched: imports are copies. They are stored in a folder named `论文审稿台` in your home folder, with one
+subfolder per paper, and every save is a new `.docx` file. You can change the location at the bottom of the paper list. The program
+folder holds no papers, so you can update by replacing it.
 
 ## Features
 

@@ -16,14 +16,14 @@
 <div class="lead"><h1>在稿子上写批注，<br>让 AI 按批注改</h1>
 <p>选中文字，写下意见，交给 AI。<br>改动另存为新版，每一处都能核对。</p>
 <div class="ways"><button type="button" class="primary" id="example"><i data-lucide="play"></i>用示例走一遍</button><button type="button" id="first-import"><i data-lucide="file-up"></i>导入我的论文</button><button type="button" id="first-new">从零开始写</button></div>
-<p class="note">支持 Word 和 Markdown，也可以把文件或文件夹拖进来。稿件保存在运行本网站的电脑上，交给 AI 修改时才会发给你选的 AI 服务。</p></div>
+<p class="note">支持 Word 和 Markdown，也可以把文件或文件夹拖进来。导入的是副本，原文件不动；交给 AI 修改时，稿件才会发给你选的 AI 服务。</p></div>
 <figure class="sheet" aria-label="示意：一处批注和 AI 的改动"><h2>1 引言</h2>
 <p>树模型可以加入天气，但在早晚高峰误差较大。本文方法在工作日的<span class="mark"><del>效果显著</del><ins>误差为 12.0 次/小时，比树模型低 26%</ins></span>，数据说明见补充文件1。</p>
 <p class="rest">站点的需求随时间和天气变化，运营方需要提前调度车辆。</p>
 <figcaption>“效果显著”太空，改成具体数字。<span>已处理</span></figcaption></figure>
 </section>
 <div id="papers" aria-live="polite"><p class="empty">正在读取…</p></div>
-<div class="place" id="place" hidden><span id="place-name"></span><code id="place-path"></code><button type="button" id="place-set">设置</button></div>
+<div class="place" id="place" hidden><span id="place-name"></span><code id="place-path"></code><button type="button" id="place-show" hidden>打开文件夹</button><button type="button" id="place-set">设置</button></div>
 <div class="place" id="opening" hidden><label for="opening-set">打开网站时进入：</label><select id="opening-set"></select></div>
 </main>
 <div class="dropping" aria-hidden="true">松开鼠标即可导入</div>

@@ -1,14 +1,17 @@
-"""命令行入口：python -m paper_review_desk <命令>"""
+"""命令行入口：python -m paper_review_desk [命令]；不带命令时启动网站并打开浏览器"""
 from __future__ import annotations
 
 import argparse
 import os
+import socket
 import sys
-import webbrowser
 from pathlib import Path
 from urllib.parse import unquote
 
 from . import __version__
+
+
+PORT = 18765
 
 
 def pictures(path) -> dict[str, bytes]:
@@ -27,14 +30,59 @@ def pictures(path) -> dict[str, bytes]:
     return found
 
 
+def busy(port: int) -> bool:
+    with socket.socket() as probe:
+        probe.settimeout(1)
+        return probe.connect_ex(('127.0.0.1', port)) == 0
+
+
+def start(library, args) -> int:
+    """启动网站。不带命令时尽量省事：已在运行就直接打开，端口被占用就换一个。"""
+    from . import desktop
+    simple = not args.command
+    port = PORT if simple else args.port
+    if simple:
+        # 优先沿用上次的端口，浏览器里存的书签才一直有效
+        last = library.setting('port')
+        places = list(dict.fromkeys([int(last) if last.isdigit() else PORT, *range(PORT, PORT + 50)]))
+        for place in places[:2]:
+            if desktop.running(library, place):
+                url = f'http://127.0.0.1:{place}/'
+                print(f'网站已经在运行：{url}')
+                desktop.browse(url)
+                return 0
+        port = next((place for place in places if not busy(place)), 0)
+    if not args.library:
+        desktop.settle(library)
+
+    from .server import create
+    token = None if getattr(args, 'no_token', False) else library.token()
+    hosts = {name.lower() for name in getattr(args, 'allow_host', [])}
+    # 用了其他域名就可能有别人经代理访问，此时不按账户放行
+    trust = not getattr(args, 'token', False) and not hosts
+    with create(library, port, token, hosts, trust) as server:
+        library.remember(port=str(server.server_port))
+        url = f'http://127.0.0.1:{server.server_port}/' + (f'login?token={token}' if token and not trust else '')
+        print(f'论文审稿台 {__version__}\n打开：{url}\n论文存放在：{library.workdir or library.papers}', flush=True)
+        if simple:
+            print('使用时请不要关闭这个窗口；关闭窗口或按 Ctrl+C 即可停止。', flush=True)
+        if simple or args.open:
+            desktop.browse(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print()
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog='paper-review-desk', description='论文审稿台')
     parser.add_argument('--version', action='version', version=__version__)
-    parser.add_argument('--library', type=Path, default=Path(os.environ.get('PAPER_REVIEW_DESK', '~/.paper-review-desk')),
+    parser.add_argument('--library', type=Path, default=os.environ.get('PAPER_REVIEW_DESK') or None,
                         help='稿件库目录（默认 ~/.paper-review-desk）')
     commands = parser.add_subparsers(dest='command')
-    serve = commands.add_parser('serve', help='启动网站（默认命令）')
-    serve.add_argument('--port', type=int, default=18765)
+    serve = commands.add_parser('serve', help='启动网站，可指定端口和访问方式')
+    serve.add_argument('--port', type=int, default=PORT)
     serve.add_argument('--open', action='store_true', help='启动后打开浏览器')
     access = serve.add_mutually_exclusive_group()
     access.add_argument('--token', action='store_true', help='总是要求口令；默认只对其他系统账户和经代理的访问要求')
@@ -58,7 +106,7 @@ def main(argv=None) -> int:
     os.umask(0o077)
 
     from .library import Library, NotFound
-    library = Library(args.library)
+    library = Library(args.library or Path('~/.paper-review-desk'))
     try:
         if args.command == 'import':
             paper = None
@@ -81,21 +129,7 @@ def main(argv=None) -> int:
             from .brief import text
             print(text(library.paper(args.paper), args.all)[0])
         else:
-            from .server import create
-            port = getattr(args, 'port', 18765)
-            token = None if getattr(args, 'no_token', False) else library.token()
-            hosts = {name.lower() for name in getattr(args, 'allow_host', [])}
-            # 用了其他域名就可能有别人经代理访问，此时不按账户放行
-            trust = not getattr(args, 'token', False) and not hosts
-            with create(library, port, token, hosts, trust) as server:
-                url = f'http://127.0.0.1:{server.server_port}/' + (f'login?token={token}' if token and not trust else '')
-                print(f'论文审稿台 {__version__}\n稿件库：{library.home}\n打开：{url}', flush=True)
-                if getattr(args, 'open', False):
-                    webbrowser.open(url)
-                try:
-                    server.serve_forever()
-                except KeyboardInterrupt:
-                    print()
+            return start(library, args)
     except NotFound:
         print('没有找到该论文', file=sys.stderr)
         return 1

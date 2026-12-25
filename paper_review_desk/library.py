@@ -37,6 +37,7 @@ from pathlib import Path
 
 from . import markdown, wordedit
 from .ooxml import validate
+from .wordstyle import headline
 
 VERSION = re.compile(r'(?P<stem>.+)_v(?P<number>\d{4})\.docx')
 IDENTIFIER = re.compile(r'[a-z0-9][a-z0-9-]{0,40}')
@@ -90,6 +91,11 @@ def clean_name(text, fallback: str, limit: int = 80) -> str:
 
 def plain_name(filename: str) -> str:
     return re.sub(r'\.(?:docx|md|markdown)$', '', filename, flags=re.I)
+
+
+# 看不出是哪篇论文的文件名，例如“正文”“论文终稿”“paper final”
+VAGUE = re.compile(r'(?:我的|新|毕业|小|大|正文|论文|文章|主|初|终|定|最|修改|返修|稿|件|版|'
+                   r'main|manuscript|paper|draft|article|text|final|revised|new|v|\d|[\s_\-().（）])+', re.I)
 
 
 def folder_name(text: str, fallback: str) -> str:
@@ -368,6 +374,12 @@ class Paper:
         """这篇论文在工作路径中的目录；还没有时为 None。"""
         return Path(self.record['folder']) if self.record.get('folder') else None
 
+    def place(self) -> Path:
+        """给人看的位置：工作路径中的论文目录、链接的原目录，或稿件库中的目录。"""
+        if self.folder and self.folder.is_dir():
+            return self.folder
+        return self.main.root if self.documents and self.main.outside else self.home
+
     def project(self):
         """论文所依据的项目，供 AI 改稿时只读查看；没有关联时为 None。"""
         from .project import Project
@@ -555,7 +567,7 @@ class Library:
         return value if isinstance(value, str) else ''
 
     def remember(self, **values: str) -> None:
-        """保存设置：workdir 工作路径，open 默认打开什么，last 上次打开的文件，ai 上次使用的 AI 工具。"""
+        """保存设置：workdir 工作路径，port 上次使用的端口，open 默认打开什么，last 上次打开的文件，ai 上次使用的 AI 工具。"""
         with self.lock:
             now = self.settings()
             if any(now.get(name) != value for name, value in values.items()):
@@ -662,8 +674,10 @@ class Library:
         text = None
         if is_markdown(filename):
             text = markdown.decode(data)
-            validate(markdown.to_docx(text))
+            word = markdown.to_docx(text)
+            validate(word)
         else:
+            word = data
             validate(data)
         if role == 'version':
             owner = self.paper(paper)
@@ -674,7 +688,10 @@ class Library:
         if role == 'supplement' and not paper:
             raise ValueError('请先导入正文，再添加补充文件')
         self.ready()
-        owner = self.paper(paper) if paper else self.create(title or plain_name(filename))
+        if not paper:
+            title = title or plain_name(filename)
+            title = VAGUE.fullmatch(title) and headline(word) or title
+        owner = self.paper(paper) if paper else self.create(title)
         item = owner.new_document(role, name, filename)
         return owner, item, self.put(item, data, text, images)
 

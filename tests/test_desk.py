@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import hashlib
 import http.client
 import http.server
@@ -12,7 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlencode
@@ -21,7 +22,8 @@ from xml.dom.minidom import parseString
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from paper_review_desk import amend, brief, checks, engine, markdown, ooxml, peer, project, revise, services, texmath, wordedit, wordread, wordstyle
+from paper_review_desk import __main__ as command
+from paper_review_desk import amend, brief, checks, desktop, engine, markdown, ooxml, peer, project, revise, services, texmath, wordedit, wordread, wordstyle
 from paper_review_desk.library import Library, NotFound
 from paper_review_desk.ooxml import validate
 from paper_review_desk.server import create
@@ -466,6 +468,48 @@ class ServerTest(Served):
         known = self.call(f'/p/{made["paper"]}/known')
         self.assertIn(hashlib.sha256(PAPER.encode()).hexdigest(), known['main'])
         self.call('/api/import?filename=a.md&role=main', b'{"content": "!"}', status=400)
+
+    def test_simple_start(self):
+        """不带命令启动：默认文件夹只在第一次使用时建立；已在运行时直接打开，不再启动一个。"""
+        home = self.folder / 'home'
+        home.mkdir()
+        fresh = Library(home / '.paper-review-desk')
+        with mock.patch.object(Path, 'home', return_value=home):
+            desktop.settle(fresh)
+            self.assertEqual(fresh.workdir, (home / desktop.FOLDER).resolve())
+            fresh.set_workdir('')
+            desktop.settle(fresh)
+            self.assertIsNone(fresh.workdir)
+        server = create(self.library, 0, self.token, trust=True)
+        threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=.02), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_port
+        self.assertTrue(desktop.running(self.library, port))
+        self.assertFalse(desktop.running(fresh, port))
+        self.library.remember(port=str(port))
+        with mock.patch.object(desktop, 'browse') as browse, mock.patch('paper_review_desk.server.create') as create_, contextlib.redirect_stdout(StringIO()):
+            self.assertEqual(command.main(['--library', str(self.library.home)]), 0)
+        browse.assert_called_once_with(f'http://127.0.0.1:{port}/')
+        create_.assert_not_called()
+
+    def test_vague_file_name(self):
+        """文件名看不出是哪篇论文时，用稿件里的题目。"""
+        text = '# 一种新的预测方法\n\n## 引言\n\n正文。\n'.encode()
+        for filename, title in (('论文终稿_v3.docx', '一种新的预测方法'), ('管道流动.docx', '管道流动')):
+            paper = self.library.store(markdown.to_docx(text.decode()), 'main', filename)[0]
+            self.assertEqual(paper.title, title)
+        self.assertEqual(self.library.store(text, 'main', '正文.md', title='正文')[0].title, '一种新的预测方法')
+
+    def test_reveal(self):
+        work = self.folder / '工作'
+        self.call('/api/workdir', dict(path=str(work), create=True))
+        made = self.call('/api/new', dict(title='新稿', starter='zh'))
+        with mock.patch.object(desktop, 'reveal') as reveal:
+            self.call('/api/reveal', dict(paper=made['paper']))
+            self.call('/api/reveal', dict(paper=''))
+            self.call('/api/reveal', dict(paper='../..'), status=404)
+        self.assertEqual([call.args[0] for call in reveal.call_args_list], [work / '新稿', work])
 
     def test_workdir_and_exports(self):
         work = self.folder / '工作'

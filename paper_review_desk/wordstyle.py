@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -211,6 +212,23 @@ def _outline(key):
         body = parse(archive, 'word/document.xml').find(W + 'body')
     headings = styles.headings(body)
     return [(headings[index], plain(block)) for index, block in enumerate(blocks(body)) if index in headings]
+
+
+def headline(data: bytes) -> str:
+    """稿件里的论文题目：使用标题样式的段落，或文首居中、加粗的一行；认不准时为空。"""
+    with ZipFile(BytesIO(data)) as archive:
+        styles = Styles(archive)
+        body = parse(archive, 'word/document.xml').find(W + 'body')
+    first = [block for block in blocks(body) if block.tag == W + 'p' and plain(block)][:10]
+    for block in first:
+        if KINDS.get(styles.name(styles.style(block)).lower()) == 'title':
+            return plain(block)
+    if first:
+        text = plain(first[0])
+        if 5 < len(text) <= 160 and not KNOWN.fullmatch(text) and not re.search(r'[:：。；;，,]', text[-1]) \
+                and (styles.bold(first[0]) or styles.setting(first[0], 'jc') == 'center'):
+            return text
+    return ''
 
 
 def outline(path: Path) -> list[tuple[int, str]]:

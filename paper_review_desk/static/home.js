@@ -81,6 +81,7 @@
       ['导入补充文件', 'FilePlus2', () => choose({paper: paper.id, role: 'supplement'})],
       ['新写补充文件', 'SquarePen', () => begin(paper)],
       ['从文件夹更新', 'FolderInput', () => chooseFolder({paper: paper.id})],
+      ...(workdir.screen ? [['打开所在文件夹', 'FolderOpen', () => reveal(paper.id)]] : []),
       ['重命名论文', 'Pencil', async () => { const title = await ask('重命名论文', '', paper.title); if (title) act(() => manage(paper.id, {action: 'rename', title})); }],
       workdir.path ? ['备份到工作路径', 'Archive', async () => {
         try { deskToast('已备份整篇论文', {path: (await send(`/p/${paper.id}/keep`, {kind: 'backup'})).path, download: `/p/${paper.id}/backup.zip`}); }
@@ -155,10 +156,13 @@
     try { workdir = await call('/api/workdir'); } catch { return; }
     $('#place').hidden = false;
     $('#place').classList.toggle('problem', Boolean(workdir.missing));
-    $('#place-name').textContent = workdir.missing ? '工作路径不存在，请重新设置：' : workdir.path ? '工作路径：' : '还没有设置工作路径，文件存放在：';
+    $('#place-name').textContent = workdir.missing ? '工作路径不存在，请重新设置：' : '论文存放在：';
     $('#place-path').textContent = $('#place-path').title = workdir.path || workdir.home;
     $('#place-set').textContent = workdir.path ? '更改' : '设置';
+    $('#place-show').hidden = !workdir.screen || Boolean(workdir.missing);
   }
+  const reveal = paper => send('/api/reveal', {paper}).catch(error => deskToast(`文件夹没有打开：${error.message}`, {bad: true}));
+  $('#place-show').onclick = () => reveal('');
   $('#place-set').onclick = () => deskFolder({title: '设置工作路径', yes: '设为工作路径', reset: workdir.path ? '恢复默认' : '', writable: true, path: workdir.missing ? '' : workdir.path,
     note: '以后新导入、新写的论文和导出的文件都自动存到这个文件夹，每篇论文一个子文件夹。已有论文留在原处。这是运行本网站的电脑上的文件夹。',
     save: async (path, create) => {
@@ -305,7 +309,10 @@
     queue.sort((a, b) => last(a) - last(b) || a.supplement - b.supplement || order.compare(a.path, b.path));
     queue.byFolder = byFolder;
     target.replaceChildren(new Option('新论文', ''), ...papers.map(item => new Option(item.title, item.id)));
-    target.value = preset.paper || '';
+    // 文件名和某篇已有论文的稿件相同时，多半是它的新版本；只是预选，可以改
+    const stems = queue.filter(entry => !entry.reason).map(entry => same(bare(entry.stem)));
+    const owners = papers.filter(paper => paper.documents.some(item => stems.includes(same(item.stem))));
+    target.value = preset.paper || (owners.length === 1 ? owners[0].id : '');
     target.disabled = false;
     async function settle() {
       known = {};
@@ -329,6 +336,8 @@
     await settle();
     const main = queue.find(entry => entry.role === 'main') || queue[0];
     $('#title').value = root && mainName.test(main?.name || '') && main.name.length < 5 ? root : main?.name || '';
+    // 第一次用、又只有一份正文时没有什么要选的，直接导入
+    if (!papers.length && queue.length === 1 && queue[0].role === 'main') importer.querySelector('form').requestSubmit();
   }
   /* Markdown 中的图片：先按相对位置找，找不到时按文件名找（须唯一） */
   async function payload(entry) {

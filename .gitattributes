@@ -1,0 +1,4 @@
+# 换行符按原样保存：.bat 必须是 CRLF，.sh 必须是 LF
+*.bat -text
+*.sh text eol=lf
+*.command text eol=lf
