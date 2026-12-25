@@ -36,7 +36,8 @@ Or `pip install .`, then `paper-review-desk serve --open`. On the first visit, t
 - Any number of supplementary files, with hover previews for references such as "Fig. S1".
 - Comments on text, paragraphs, sections, figures, figure regions, tables or the whole paper, each of which can be resolved,
   declined or reopened.
-- Comparison of any two versions, covering text, figures and tables.
+- Comparison of any two versions, covering text, figures and tables. Each figure and table has its own version history,
+  where it can also be commented on.
 - Text edits in the browser, saved as a new version with formatting preserved.
 - Export to Word with native comments, an offline page, a combined comment list, or a full backup.
 - Pre-submission checks for numbering, citations, abbreviations and leftover placeholders.

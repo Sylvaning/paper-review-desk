@@ -14,13 +14,14 @@ import time
 import unittest
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote, urlencode
 from unittest import mock
 from xml.dom.minidom import parseString
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from paper_review_desk import checks, engine, markdown, ooxml, peer, project, revise, services, texmath, wordedit, wordread, wordstyle
+from paper_review_desk import brief, checks, engine, markdown, ooxml, peer, project, revise, services, texmath, wordedit, wordread, wordstyle
 from paper_review_desk.library import Library, NotFound
 from paper_review_desk.ooxml import validate
 from paper_review_desk.server import create
@@ -78,6 +79,27 @@ class WordTest(Folder):
         self.assertTrue(wordread.preview(path, '图S1')['image'].startswith('data:image/png;base64,'))
         self.assertIn('说明见', wordread.preview(path, 'S1')['excerpt'])
         self.assertIsNone(wordread.preview(path, '图S9'))
+
+    def test_merged_cells_keep_their_width(self):
+        table = sample.table([['误差', '说明'], ['1', '2']]).replace('<w:tc>', '<w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr>', 1)
+        found = wordread.tables(self.file(sample.docx([sample.paragraph('表1 误差'), table])))['表1']
+        self.assertEqual(found['spans'], [[2, 1], [1, 1]])
+        plain = wordread.tables(self.file(sample.supplement('材料'), 'b.docx'))['表S1']
+        self.assertNotIn('spans', plain)
+
+    def test_brief_names_the_table_and_cell(self):
+        rows = [['方法', '误差'], ['甲', '0.2'], ['乙', '0.3']]
+        path = self.file(sample.docx([sample.paragraph('表1 误差'), sample.table(rows), sample.paragraph('表2 误差'), sample.table(rows),
+                                      sample.paragraph('表3 参数'), sample.table([['名称', '值'], ['层数', '4']])]))
+        item = SimpleNamespace(versions=lambda: [path])
+        say = lambda **values: brief.table_place(dict(file=path.name, **values), item)
+        self.assertEqual(say(target_type='cell', row=1, column=1, quote='4'), '表3 参数，第 2 行第 2 列（含表头），“层数”行，“值”列')
+        # 两张表内容相同时，靠批注中记下的题注区分；没有记下就只写行列
+        self.assertEqual(say(target_type='cell', row=1, column=1, quote='0.2', prefix='表2 误差'), '表2 误差，第 2 行第 2 列（含表头），“甲”行，“误差”列')
+        self.assertEqual(say(target_type='cell', row=1, column=1, quote='0.2'), '第 2 行第 2 列（含表头）')
+        self.assertEqual(say(target_type='table', quote='| 名称 | 值 |'), '表3 参数')
+        self.assertEqual(say(target_type='paragraph', quote='[表行] 层数 | 值: 4'), '表3 参数')
+        self.assertEqual(say(target_type='paragraph', quote='层数'), '')
 
     def test_edit_changes_only_selected_text(self):
         data = sample.main_paper()
@@ -614,6 +636,11 @@ sys.stdout.buffer.write(('说明\\n```json\\n' + json.dumps(dict(edits=edits, re
         self.assertEqual(self.headers['Location'], '/papers')
         paper, _ = self.example()
         self.call(f'/p/{paper}/supp-1/')
+        # 页面先发出，随后才记下上次打开的文件
+        for _ in range(200):
+            if self.library.setting('last').endswith('/supp-1'):
+                break
+            time.sleep(.01)
         self.call('/', status=303)
         self.assertEqual(self.headers['Location'], f'/p/{paper}/supp-1/')
         self.call('/papers')

@@ -255,102 +255,6 @@
   addEventListener('desk-data', () => setTimeout(refresh));
   refresh();
 
-  const historyButton = document.createElement('button');
-  historyButton.type = 'button';
-  historyButton.className = 'nav-tab';
-  historyButton.textContent = '表格演进';
-  historyButton.setAttribute('aria-haspopup', 'dialog');
-  nav.querySelector('[data-view="figures"]').after(historyButton);
-  const historyPanel = document.createElement('dialog');
-  historyPanel.id = 'table-history';
-  historyPanel.setAttribute('aria-label', '表格演进');
-  historyPanel.innerHTML = `<div class="history-tools"><strong>表格演进</strong>
-    <select aria-label="表格"></select><label>基线 <select></select></label>
-    <label>查看 <select></select></label><button type="button" title="关闭" aria-label="关闭">关闭</button></div>
-    <div class="history-data"></div>`;
-  document.body.append(historyPanel);
-  const [tableChoice, baseline, chosen] = historyPanel.querySelectorAll('select');
-  const output = historyPanel.querySelector('.history-data');
-  const closeHistory = historyPanel.querySelector('button');
-  closeHistory.onclick = () => historyPanel.close();
-  const endpoint = `${base}/tables`;
-  async function snapshots(path) {
-    const response = await fetch(endpoint + path, {cache:'no-store'});
-    if (!response.ok) throw Error('无法读取版本');
-    return response.json();
-  }
-  function paintTable(previous, next) {
-    const title = document.createElement('h3');
-    title.textContent = (next || previous).title;
-    output.replaceChildren(title);
-    const table = document.createElement('table');
-    const before = previous?.rows || [];
-    const after = next?.rows || [];
-    let changes = 0;
-    for (let index = 0; index < Math.max(before.length, after.length); index++) {
-      const row = table.insertRow();
-      const oldRow = before[index] || [];
-      const newRow = after[index] || [];
-      for (let column = 0; column < Math.max(oldRow.length, newRow.length); column++) {
-        const cell = row.insertCell();
-        if (!baseline.value || oldRow[column] === newRow[column]) {
-          cell.textContent = newRow[column];
-          continue;
-        }
-        changes++;
-        for (const [tag,value] of [['del',oldRow[column]],['ins',newRow[column]]]) {
-          if (value === undefined) continue;
-          const mark = document.createElement(tag);
-          mark.textContent = value || '（空）';
-          cell.append(mark);
-        }
-      }
-    }
-    if (baseline.value) {
-      const summary = document.createElement('p');
-      summary.textContent = !previous ? '新增表格' : !next ? '已删除表格' : `按行列位置对比 · ${changes} 个单元格变化`;
-      if (previous && next && previous.title !== next.title) summary.append(' · 原题：'+previous.title);
-      output.append(summary);
-    }
-    const scroll = document.createElement('div');
-    scroll.className = 'history-scroll';
-    scroll.append(table);
-    output.append(scroll);
-  }
-  let request = 0;
-  async function compareTables() {
-    const ticket = ++request;
-    output.textContent = '正在读取表格…';
-    tableChoice.disabled = true;
-    try {
-      const [before, after] = await Promise.all([baseline.value ? snapshots('/'+baseline.value) : {}, snapshots('/'+chosen.value)]);
-      if (ticket !== request) return;
-      const keys = [...new Set([...Object.keys(after), ...Object.keys(before)])];
-      const selected = tableChoice.value;
-      tableChoice.replaceChildren(...keys.map(key=>new Option(key,key)));
-      if (!keys.length) { output.textContent = '此版本没有表格'; return; }
-      if (keys.includes(selected)) tableChoice.value = selected;
-      tableChoice.disabled = false;
-      tableChoice.onchange = () => paintTable(before[tableChoice.value], after[tableChoice.value]);
-      tableChoice.onchange();
-    } catch { if (ticket === request) output.textContent = '表格读取失败，请重新打开'; }
-  }
-  baseline.onchange = chosen.onchange = compareTables;
-  closeHistory.replaceChildren(icon('X') || '关闭');
-  historyButton.onclick = async () => {
-    historyPanel.showModal();
-    output.textContent = '正在读取版本…';
-    try {
-      const versions = await snapshots('');
-      chosen.replaceChildren(...versions.map(version=>new Option(version,version)));
-      baseline.replaceChildren(new Option('不对比',''),...versions.map(version=>new Option(version,version)));
-      chosen.value = versions.at(-1);
-      baseline.value = versions.at(-2) || '';
-      baseline.disabled = versions.length < 2;
-      await compareTables();
-    } catch { output.textContent = '版本读取失败，请重新打开'; }
-  };
-
   const popup = document.createElement('div');
   popup.id = 'supp-preview';
   popup.hidden = true;
@@ -595,7 +499,7 @@
       if (card.dataset.deskState === state) continue;
       card.dataset.deskState = state;
       card.querySelector('.desk-resolve')?.remove();
-      if (card.closest('details.noise-box')) receipt(card, id, result);
+      if (card.closest('details.noise-box:not(.table-earlier)')) receipt(card, id, result);
       card.classList.toggle('is-settled', done);
       const bar = make('div', {className:'desk-resolve'});
       bar.onclick = event => event.stopPropagation();

@@ -139,6 +139,11 @@ def _theme(match):
     return f'var(--{_INK[code]})' if code in _INK else match[0]
 
 
+_TABLES = '''window.deskEngine = {state, currentMs, makeTarget, newComment, saveComments, staleAnchor, scopeLabel, switchView, goToAnchor,
+        draftOf: key => drafts.get(key)?.body};
+      '''
+
+
 class Template:
     """引擎模板：主题变量、可变接口前缀。提供引擎所需的 read_text。"""
 
@@ -159,6 +164,14 @@ class Template:
         rest = rest.replace('跳过已 applied 回执', '跳过已处理和不采纳的')
         rest = rest.replace('DATA.comment_results?.[c.comment_id]?.resolution !== "applied")',
                             '!["applied", "rejected"].includes(DATA.comment_results?.[c.comment_id]?.resolution))')
+        # 表格演进页（static/tables.js）与图件演进共用同一套切换、编辑和重绘时机
+        for old, new in (('state.view === "figures"', '(state.view === "figures" || state.view === "tables")'),
+                         ('viewName === "figures"', '(viewName === "figures" || viewName === "tables")'),
+                         ('function renderFiguresView() {', _TABLES + 'function renderFiguresView() {\n        if (state.view === "tables") { window.deskTables.render(); return; }'),
+                         ('document.getElementById("fig-detail-rail").classList.toggle("is-collapsed", !state.railOpen);',
+                          'document.querySelectorAll(".fig-detail-rail").forEach(rail => rail.classList.toggle("is-collapsed", !state.railOpen));')):
+            assert old in rest, old
+            rest = rest.replace(old, new)
         return head[:root_end] + styles + '</style>' + rest
 
 

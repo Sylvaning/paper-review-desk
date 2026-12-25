@@ -134,7 +134,7 @@ class Workspace:
             tail = ('<script src="/static/vendor/katex/katex.min.js"></script><script src="/static/vendor/lucide/lucide.min.js"></script>'
                     f'<script>window.deskContext={script_json(context)};window.deskTitles={script_json(subheadings)};'
                     f'window.deskFormats={script_json(formats(history))};window.deskPreviews=').encode() \
-                + self.externalize(script_json(previews).encode()) + f';</script><script src="/static/notice.js?{tag}"></script><script src="/static/count.js?{tag}"></script><script src="/static/tour.js?{tag}"></script><script src="/static/desk.js?{tag}"></script><script src="/static/folder.js?{tag}"></script><script src="/static/services.js?{tag}"></script><script src="/static/revise.js?{tag}"></script></body>'.encode()
+                + self.externalize(script_json(previews).encode()) + f';</script><script src="/static/notice.js?{tag}"></script><script src="/static/count.js?{tag}"></script><script src="/static/tour.js?{tag}"></script><script src="/static/desk.js?{tag}"></script><script src="/static/tables.js?{tag}"></script><script src="/static/folder.js?{tag}"></script><script src="/static/services.js?{tag}"></script><script src="/static/revise.js?{tag}"></script></body>'.encode()
             text = text.replace(b'</head>', head.encode(), 1)
             place = text.rindex(b'</body>')
             text = text[:place] + tail + text[place + 7:]

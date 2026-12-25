@@ -93,6 +93,16 @@ def rows(table) -> list[list[str]]:
             for row in table.findall(W + 'tr')]
 
 
+def spans(table) -> list[list[int]]:
+    """每个单元格横跨的列数。"""
+    found = []
+    for row in table.findall(W + 'tr'):
+        marks = [cell.find(f'{W}tcPr/{W}gridSpan') for cell in row.findall(W + 'tc')]
+        values = ['1' if mark is None else mark.get(W + 'val', '1') for mark in marks]
+        found.append([int(value) if value.isdecimal() else 1 for value in values])
+    return found
+
+
 @lru_cache(maxsize=64)
 def _tables(key):
     with ZipFile(key[0]) as archive:
@@ -108,6 +118,9 @@ def _tables(key):
             if name in result:
                 name += f' ({len(result) + 1})'
             result[name] = dict(title=title, rows=rows(block))
+            wide = spans(block)
+            if any(count > 1 for row in wide for count in row):
+                result[name]['spans'] = wide
             caption = ''
     return result
 

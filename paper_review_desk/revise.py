@@ -269,7 +269,7 @@ class Job:
             lines += [LOOK.replace('{rounds}', str(ROUNDS)), '## 项目目录', '', self.project.overview(), '']
         lines += ['# 批注', '']
         for item, comment in self.comments:
-            lines += [f'## {comment["comment_id"]}', f'- 文件：{item.id}（{item.name}）', *brief.details(comment, item.results().get(comment['comment_id'])), '']
+            lines += [f'## {comment["comment_id"]}', f'- 文件：{item.id}（{item.name}）', *brief.details(comment, item, item.results().get(comment['comment_id'])), '']
         for item in self.paper.documents:
             if item.id in self.drafts:
                 draft = self.drafts[item.id]
