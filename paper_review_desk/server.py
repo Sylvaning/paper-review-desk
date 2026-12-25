@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from xml.etree.ElementTree import ParseError
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from . import __version__, brief, checks, engine, markdown, peer, revise, services, wordedit, wordread
+from . import __version__, amend, brief, checks, engine, markdown, peer, revise, services, wordedit, wordread
 from .library import IDENTIFIER, MEDIA, Library, NotFound, Paper, is_markdown, trouble
 from .ooxml import MAX_FILE, MAX_IMAGE, DocxError
 from .wordstyle import formats, outline
@@ -134,7 +134,7 @@ class Workspace:
             tail = ('<script src="/static/vendor/katex/katex.min.js"></script><script src="/static/vendor/lucide/lucide.min.js"></script>'
                     f'<script>window.deskContext={script_json(context)};window.deskTitles={script_json(subheadings)};'
                     f'window.deskFormats={script_json(formats(history))};window.deskPreviews=').encode() \
-                + self.externalize(script_json(previews).encode()) + f';</script><script src="/static/notice.js?{tag}"></script><script src="/static/count.js?{tag}"></script><script src="/static/tour.js?{tag}"></script><script src="/static/desk.js?{tag}"></script><script src="/static/tables.js?{tag}"></script><script src="/static/folder.js?{tag}"></script><script src="/static/services.js?{tag}"></script><script src="/static/revise.js?{tag}"></script></body>'.encode()
+                + self.externalize(script_json(previews).encode()) + f';</script><script src="/static/notice.js?{tag}"></script><script src="/static/count.js?{tag}"></script><script src="/static/tour.js?{tag}"></script><script src="/static/desk.js?{tag}"></script><script src="/static/tables.js?{tag}"></script><script src="/static/folder.js?{tag}"></script><script src="/static/amend.js?{tag}"></script><script src="/static/services.js?{tag}"></script><script src="/static/revise.js?{tag}"></script></body>'.encode()
             text = text.replace(b'</head>', head.encode(), 1)
             place = text.rindex(b'</body>')
             text = text[:place] + tail + text[place + 7:]
@@ -443,6 +443,8 @@ class Desk(http.server.BaseHTTPRequestHandler):
         if route == 'paper':
             rows, _ = wordedit.document(history[-1].read_bytes())
             return self.reply(dict(files=[item.name for item in history], rows=rows, saved=history[-1].stat().st_mtime))
+        if route == 'passages':
+            return self.reply(amend.passages(document))
         if route == 'tables':
             return self.reply(wordread.tables(self.version(document, rest[1])) if len(rest) > 1 else [item.stem[-5:] for item in history])
         if route == 'word' and len(rest) == 2:
@@ -626,6 +628,8 @@ class Desk(http.server.BaseHTTPRequestHandler):
             request = self.json_body()
             version = document.edit(request['base'], request['edits'])
             return self.reply(dict(base=version.name, path=str(version)))
+        if rest[1:] == ['amend']:
+            return self.amend(paper, document, self.json_body())
         if rest[1:] == ['keep']:
             return self.keep(paper, document, self.json_body())
         if rest[1:] == ['draft']:
@@ -651,6 +655,27 @@ class Desk(http.server.BaseHTTPRequestHandler):
         if not document.versions():
             raise Problem(409, '这份文件还没有任何版本')
         self.delegate(self.site.workspace(paper, document), paper, document)
+
+    def amend(self, paper, document, request):
+        """作者在审阅页上直接修改：存为新版，标记顺带处理的批注，其余批注跟到新版。"""
+        job = self.site.jobs.get(paper.id)
+        if job and job.state == 'running':
+            raise Problem(409, 'AI 正在改稿，等它完成后再存为新版；你的修改会留在页面上')
+        done = [str(item) for item in request.get('done') or []]
+        space = self.site.workspace(paper, document)
+        _, before, _ = space.state.get_snapshot()
+        version = amend.apply(document, str(request.get('seal') or ''), request.get('edits'))
+        for comment in done:
+            try:
+                document.resolve(comment, 'applied', '作者自己修改')
+            except NotFound:
+                pass
+        try:
+            moved = engine.carry(space.state, before, {item['comment_id'] for item in document.pending()})
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            moved = 0  # 新版已存好；批注留在上一版，页面会列在“前几版的批注”中
+        self.site.brief(paper.id)
+        self.reply(dict(version=version.stem[-5:], path=str(version), moved=moved, results=document.results()))
 
     def receive(self):
         """导入 Word 或 Markdown：文件为请求正文，其余信息在地址参数中。

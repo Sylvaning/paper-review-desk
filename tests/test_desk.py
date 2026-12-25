@@ -21,7 +21,7 @@ from xml.dom.minidom import parseString
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from paper_review_desk import brief, checks, engine, markdown, ooxml, peer, project, revise, services, texmath, wordedit, wordread, wordstyle
+from paper_review_desk import amend, brief, checks, engine, markdown, ooxml, peer, project, revise, services, texmath, wordedit, wordread, wordstyle
 from paper_review_desk.library import Library, NotFound
 from paper_review_desk.ooxml import validate
 from paper_review_desk.server import create
@@ -743,6 +743,85 @@ class FakeService(http.server.BaseHTTPRequestHandler):
             text = self.server.answers.pop(0)(body['messages'])
             parts = [dict(choices=[dict(delta=dict(content=text[at:at + 7]))]) for at in range(0, len(text), 7)] + [dict(choices=[dict(delta={}, finish_reason=self.server.end)])]
             self.reply(200, b': keep-alive\n\n' + b''.join(b'data: ' + json.dumps(part).encode() + b'\n\n' for part in parts) + b'data: [DONE]\n\n', 'text/event-stream')
+
+
+class AmendTest(Served):
+    """作者在审阅页上直接修改。"""
+
+    def blocks(self, page):
+        found = self.call(f'{page}/passages')
+        return found, {block['text']: block for block in found['blocks']}
+
+    def test_word(self):
+        body = (sample.paragraph('结果', '1') + sample.paragraph('第一段正文，讲述实验的设置与数据来源。') + sample.paragraph('第二段正文，讲述实验的结果与主要误差。')
+                + sample.paragraph('表1 误差') + sample.table([['方法', '误差'], ['甲', '0.2']]) + sample.paragraph('第三段正文，讲述结论与今后的工作安排。'))
+        paper = self.load(sample.docx([body]), 'main', 'a.docx', title='稿')['paper']
+        page = f'/p/{paper}/main'
+        found, by = self.blocks(page)
+        self.assertEqual(found['form'], 'word')
+        first, second, third = (next(block for text, block in by.items() if text.startswith(name)) for name in ('第一段', '第二段', '第三段'))
+        table = next(block for block in found['blocks'] if 'table' in block)
+        self.assertEqual(table['table'][1]['cells'][1], [[['0.2', '']]])
+        space = self.server.RequestHandlerClass.site.workspace(self.library.paper(paper), self.library.paper(paper).main)
+        engine.add_comments(space.state, self.library.paper(paper).main.versions()[-1],
+                            [dict(author='', date='', text=text, quote=quote, paragraph='') for text, quote in (('改', '实验的设置'), ('留', '今后的工作'), ('删去的', '主要误差'))])
+        ids = {item['body']: item['comment_id'] for item in self.library.paper(paper).main.comments()}
+        edits = {first['id']: {'text': ['第一段正文，说明实验的设置与数据来源。'], 'after': '新的一段。\n又一段。'}, second['id']: {'gone': True},
+                 table['id']: {'cells': {'1,1': ['0.1']}}}
+        reply = self.call(f'{page}/amend', dict(seal=found['seal'], edits=edits, done=[ids['改']]))
+        main = self.library.paper(paper).main
+        text = wordread.markup(main.versions()[-1], engine.scan_project)
+        self.assertEqual((reply['version'], reply['moved']), ('v0002', 1))
+        self.assertIn('说明实验的设置与数据来源。\n\n新的一段。\n\n又一段。\n\n表1 误差', text)
+        self.assertIn('| 甲 | 0.1 |', text)
+        self.assertNotIn('第二段', text)
+        # 没处理的批注跟到新版，所在段落已删的留在原版本
+        files = {item['body']: item['file'][-10:-5] for item in main.comments()}
+        self.assertEqual(files, {'改': 'v0001', '留': 'v0002', '删去的': 'v0001'})
+        self.assertEqual({item['body'] for item in main.pending()}, {'留', '删去的'})
+        # 旧页面上的改动不会写到新版上
+        self.assertIn('刷新', self.call(f'{page}/amend', dict(seal=found['seal'], edits=edits), status=409)['error'])
+        now, by = self.blocks(page)
+        for wrong in ({'999': {'gone': True}}, {next(iter(by.values()))['id']: {'text': ['a\nb']}}, {}):
+            self.call(f'{page}/amend', dict(seal=now['seal'], edits=wrong), status=409)
+        self.assertEqual(len(main.versions()), 2)
+
+    def test_word_keeps_formats_and_references(self):
+        run = lambda text, extra='': f'<w:r><w:rPr>{extra}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>'
+        body = ('<w:p>' + run('误差为') + run('0.2', '<w:b/>') + run('。') + run('[1]', '<w:vertAlign w:val="superscript"/>') + '</w:p>'
+                '<w:p><w:bookmarkStart w:id="1" w:name="_Ref1"/>' + run('被引用的一段') + '<w:bookmarkEnd w:id="1"/></w:p>'
+                '<w:p>' + run('见') + '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF _Ref1 </w:instrText></w:r>'
+                '<w:r><w:fldChar w:fldCharType="separate"/></w:r>' + run('图1') + '<w:r><w:fldChar w:fldCharType="end"/></w:r>' + run('。') + '</w:p>')
+        word = amend.Word(sample.docx([body]))
+        first, marked, field = word.list()
+        self.assertEqual(first['parts'], [[['误差为', ''], ['0.2', 'b'], ['。', ''], ['[1]', 'sup']]])
+        self.assertEqual((marked['fixed'], field['fixed'], field['parts']), (['delete'], [], [[['见', '']], '图1', [['。', '']]]))
+        with self.assertRaisesRegex(ValueError, '交叉引用'):
+            amend.Word(word.data).apply({marked['id']: {'gone': True}})
+        made = amend.Word(word.apply({first['id']: {'text': [['平均误差为', '0.15', '。已核对。', '[1]']]}, field['id']: {'text': ['参见', '，下同。']}})).list()
+        self.assertEqual(made[0]['parts'], [[['平均误差为', ''], ['0.15', 'b'], ['。已核对。', ''], ['[1]', 'sup']]])
+        # 只有整栏文字时，按前后文字比对，没改的片段保持原样
+        plain = amend.Word(amend.Word(word.data).apply({first['id']: {'text': ['误差约为0.2。[2]']}})).list()
+        self.assertEqual(plain[0]['parts'], [[['误差约为', ''], ['0.2', 'b'], ['。', ''], ['[2]', 'sup']]])
+        self.assertEqual(made[2]['parts'], [[['参见', '']], '图1', [['，下同。', '']]])
+
+    def test_markdown(self):
+        text = '---\ntitle: 稿\n---\n\n# 一\n\n第一段 $a|b$ 与**重点**。\n第二行。\n\n- 项一\n- 项二\n\n表1 误差\n\n| 方法 | 误差 |\n|---|---|\n| $|x|$ | 0.2 |\n| 乙 \\| 丙 | 0.3 |\n\n## 二\n\n末段。\n'
+        paper = self.load(json.dumps(dict(content=base64.b64encode(text.encode()).decode())).encode(), 'main', 'a.md', title='稿')['paper']
+        page = f'/p/{paper}/main'
+        found, _ = self.blocks(page)
+        self.assertEqual([block['source'] for block in found['blocks'] if 'table' not in block],
+                         ['title: 稿', '# 一', '第一段 $a|b$ 与**重点**。\n第二行。', '- 项一', '- 项二', '表1 误差', '## 二', '末段。'])
+        ids = {block['source']: block['id'] for block in found['blocks']}
+        table = next(block['id'] for block in found['blocks'] if 'table' in block)
+        self.call(f'{page}/amend', dict(seal=found['seal'], edits={
+            ids['# 一']: {'text': '# 壹'}, ids['- 项一']: {'after': '- 新项'}, ids['- 项二']: {'gone': True}, ids['末段。']: {'after': '再一段。'},
+            table: {'cells': {'1,1': ['0.1'], '2,1': ['a|b']}}}))
+        main = self.library.paper(paper).main
+        made = main.source(main.versions()[-1]).read_text(encoding='utf-8')
+        self.assertIn('# 壹\n\n第一段 $a|b$ 与**重点**。\n第二行。\n\n- 项一\n\n- 新项\n\n表1 误差\n\n| 方法 | 误差 |\n|---|---|\n| $|x|$ | 0.1 |\n| 乙 \\| 丙 | a\\|b |\n\n## 二\n\n末段。\n\n再一段。', made)
+        main.keep_draft(made + '草稿')
+        self.assertTrue(self.call(f'{page}/passages')['draft'])
 
 
 class ServiceTest(ReviseTest):

@@ -645,12 +645,13 @@
     }, 120);
   });
 
-  window.deskReview = {documents, pending, refresh, post, make, icon, home, here, outcomes};
+  window.deskReview = {documents, pending, refresh, post, make, icon, home, here, outcomes, settledBy:id => settled.includes((here.results?.[id] || window.deskData.comment_results?.[id])?.resolution)};
   const guideTour = () => deskTour('review', [
     {title:'三步改完一稿', text:'在稿子上写批注，把批注交给 AI 修改，再核对它改了哪里。下面带你看一遍。', next:'开始'},
     {at:'.para-wrap', title:'第一步：写批注', text:'用鼠标选中一段文字，或点段落右侧的“+”。图和表格也可以批注。'},
     {at:'.inspector-rail', title:'写下意见并保存', text:'在右栏写清楚希望怎样改，点“保存批注”。所有批注和处理结果都列在这里。'},
     {at:'#btn-open-export', title:'第二步：交给 AI 修改', text:'写完批注点这里，确认要处理哪些，再选一个 AI 工具；没有的话，填一个 API 密钥就能用。论文来自某个项目时，也在这里关联。'},
+    {at:'#desk-amend', title:'也可以自己改', text:'点这里，再点任意文字或表格单元格就能直接改；改好几处后一起“存为新版”，原来的版本都会保留。'},
     {at:'[data-mode="diff"]', always:true, title:'第三步：核对改动', text:'AI 改完会存成新版，并自动切到“修订痕”。红色是删去的，绿色是新加的。不满意就再写批注。'},
     {at:'#desk-docs', title:'正文和补充文件', text:'在这里切换。正文提到的“图S1”“表S1”可以悬停预览。'},
     {at:'#desk-home', title:'换一篇论文', text:'点论文名可以切换论文、导入稿件或新写一篇，也可以设置下次打开网站时进入哪一份。'},

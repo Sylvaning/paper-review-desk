@@ -140,6 +140,7 @@
   }
   function choose(line) {
     if (current === line) return;
+    fixing = null;
     current = line;
     if (!line) return;
     // 默认对比最近一次有改动的前后两版
@@ -210,7 +211,7 @@
   document.querySelector('.nav-tab[data-view="figures"]').after(tab);
   const empty = text => make('div', {className:'empty-msg', textContent:text});
   const option = (value, chosen) => new Option(value, value, false, value === chosen);
-  let picked = null, painted = '';
+  let picked = null, painted = '', fixing = null;
 
   function names() {
     list.replaceChildren(...lines.map(line => {
@@ -267,10 +268,12 @@
           if (real && !before) cell.prepend(make('del', {textContent:'（空）'}));
           if (real && !after) cell.append(make('ins', {textContent:'（空）'}));
         } else cell.append(...(side === 'old' ? [before || ''] : text()));
+        const mine = spot && now === current.table && side !== 'old' && order.includes(j) ? window.deskAmend.value(spot.section, spot.part, order.indexOf(j), q) : undefined;
+        if (mine !== undefined) cell.replaceChildren(make('del', {textContent:after || '（空）'}), make('ins', {textContent:mine || '（空）'}));
         if (differs && side !== 'both') cell.classList.add(side === 'old' ? 'is-before' : 'is-after');
         if (spot && now === current.table && side !== 'old' && after !== undefined && order.includes(j)) {
           Object.assign(cell.dataset, {row:order.indexOf(j), column:q});
-          cell.title = '点击批注这个单元格';
+          cell.title = '点击批注或修改这个单元格';
           if (picked?.row === order.indexOf(j) && picked.column === q) cell.classList.add('is-picked');
         }
         row.append(cell);
@@ -291,7 +294,7 @@
     const many = versions.length > 1;
     const mode = many ? view.mode : 'single';
     const marked = own.filter(comment => comment.target_type === 'cell').map(comment => `${comment.row},${comment.column}`);
-    const key = JSON.stringify([lines.indexOf(current), current.latest, current.key, mode, view.from, view.to, picked, marked, spot?.ms.content_hash, spot?.ms.is_readonly]);
+    const key = JSON.stringify([lines.indexOf(current), current.latest, current.key, mode, view.from, view.to, picked, marked, spot?.ms.content_hash, spot?.ms.is_readonly, window.deskAmend.stamp()]);
     if (key === painted) return;
     const same = painted && JSON.stringify(JSON.parse(painted).slice(0, 6)) === JSON.stringify(JSON.parse(key).slice(0, 6));
     const scrolls = same ? [canvas, ...canvas.querySelectorAll('.desk-table-wrap, .fig-compare-body')].map(node => [node.scrollLeft, node.scrollTop]) : [];
@@ -369,10 +372,24 @@
     const cell = event.target.closest('[data-row]');
     if (!cell || !getSelection().isCollapsed) return;
     const row = Number(cell.dataset.row), column = Number(cell.dataset.column);
+    fixing = null;
     picked = picked?.row === row && picked.column === column ? null : {row, column};
+    // 已在“自己修改”状态时，点单元格就是改
+    if (picked && window.deskAmend.on) { fix(); return; }
     render();
     if (picked) detail.querySelector('#table-cmt-input')?.focus();
   });
+
+  /* 直接改选中的单元格 */
+  async function fix() {
+    const cell = picked;
+    if (!await window.deskAmend.start()) return;
+    const {spot} = notes(current);
+    fixing = cell && spot && window.deskAmend.editor(spot.section, spot.part, cell.row, cell.column, () => { fixing = picked = null; render(); });
+    if (cell && !fixing) deskToast('这个单元格不能在网页中直接改，请在 Word 中修改后导入新版', {bad:true});
+    render();
+    fixing?.focus();
+  }
 
   /* ---------- 右栏 ---------- */
   const draftKey = () => `desk-table-draft:${base}:${current.key}`;
@@ -463,12 +480,14 @@
       if (picked) {
         const text = rendered(spot)[picked.row]?.[picked.column]?.textContent.trim() || '（空）';
         const clear = make('button', {type:'button', className:'btn-ghost btn-xs', textContent:'改为整张表'});
-        clear.onclick = () => { picked = null; render(); };
-        where.append(make('span', {textContent:`第 ${picked.row + 1} 行 ${picked.column + 1} 列：${text}`}), clear);
-      } else where.append(make('span', {textContent:'针对整张表；点表中的单元格可以只批注那一格'}));
+        clear.onclick = () => { fixing = picked = null; render(); };
+        const direct = make('button', {type:'button', className:'btn-ghost btn-xs', id:'fix-table-cell', textContent:'自己改这一格'});
+        direct.onclick = fix;
+        where.append(make('span', {textContent:`第 ${picked.row + 1} 行 ${picked.column + 1} 列：${text}`}), make('span', {className:'table-picks'}, ...(fixing ? [] : [direct]), clear));
+      } else where.append(make('span', {textContent:'针对整张表；点表中的单元格可以只批注或修改那一格'}));
       const button = make('button', {type:'button', className:'btn-primary', id:'save-table-cmt', textContent:'保存批注'});
       button.onclick = () => save(spot);
-      block.append(make('div', {className:'composer'}, where, area, make('div', {className:'composer-foot'}, make('span', {className:'cmt-hint', textContent:'Ctrl+Enter 保存'}), button)));
+      block.append(fixing && picked ? make('div', {className:'composer'}, where, fixing.node) : make('div', {className:'composer'}, where, area, make('div', {className:'composer-foot'}, make('span', {className:'cmt-hint', textContent:'Ctrl+Enter 保存'}), button)));
     } else block.append(empty(current.alive ? '没能在正文中对上这张表，请到“文稿审阅”里批注' : '当前版已没有这张表，不能再批注'));
     block.append(...now.map(card));
     if (before.length) {

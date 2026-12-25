@@ -26,36 +26,47 @@ def _write(source, replaced: dict[str, bytes]) -> bytes:
     return output.getvalue()
 
 
+def _paragraphs(tree):
+    """依次给出 (段落, 片段)；片段为 [位置键或 None, 文字, 文字节点]，公式、图片、域和制表符没有位置键。"""
+    fields = number = 0
+    for paragraph in tree.getElementsByTagName('w:p'):
+        parts = []
+        for node in paragraph.getElementsByTagName('*'):
+            if node.tagName == 'w:fldChar':
+                kind = node.getAttribute('w:fldCharType')
+                fields += (kind == 'begin') - (kind == 'end')
+            if node.tagName in ('m:oMath', 'w:drawing', 'w:br', 'w:tab'):
+                parts.append([None, {'m:oMath': '〔公式〕', 'w:drawing': '〔图〕', 'w:br': '\n', 'w:tab': '\t'}[node.tagName], None])
+            if node.tagName != 'w:t' or not node.firstChild:
+                continue
+            key = f'{number}:{len(parts)}' if not fields and node.parentNode.parentNode is paragraph else None
+            parts.append([key, node.firstChild.data, node])
+        if parts:
+            number += 1
+            yield paragraph, parts
+
+
+def _put(node, text):
+    if not isinstance(text, str) or any(ord(char) < 32 for char in text):
+        raise ValueError('仅支持段内纯文本')
+    if not node.firstChild:
+        node.appendChild(node.ownerDocument.createTextNode(''))
+    node.firstChild.data = text
+    node.setAttribute('xml:space', 'preserve')
+
+
 def document(data: bytes, edits=None):
     """返回 (可编辑段落, 新文件字节)。edits 为 {位置键: 新文字}。"""
     edits = dict(edits or {})
     rows = []
     with ZipFile(BytesIO(data)) as source:
         tree = parseString(read_xml(source, PART))
-        fields = 0
-        for paragraph in tree.getElementsByTagName('w:p'):
-            parts = []
-            for node in paragraph.getElementsByTagName('*'):
-                if node.tagName == 'w:fldChar':
-                    kind = node.getAttribute('w:fldCharType')
-                    fields += (kind == 'begin') - (kind == 'end')
-                if node.tagName in ('m:oMath', 'w:drawing', 'w:br', 'w:tab'):
-                    parts.append([None, {'m:oMath': '〔公式〕', 'w:drawing': '〔图〕', 'w:br': '\n', 'w:tab': '\t'}[node.tagName]])
-                if node.tagName != 'w:t' or not node.firstChild:
-                    continue
-                text = node.firstChild.data
-                key = None
-                if not fields and node.parentNode.parentNode is paragraph:
-                    key = f'{len(rows)}:{len(parts)}'
-                    if key in edits:
-                        text = edits.pop(key)
-                        if not isinstance(text, str) or any(ord(char) < 32 for char in text):
-                            raise ValueError('仅支持段内纯文本')
-                        node.firstChild.data = text
-                        node.setAttribute('xml:space', 'preserve')
-                parts.append([key, text])
-            if parts:
-                rows.append(parts)
+        for _, parts in _paragraphs(tree):
+            for part in parts:
+                if part[0] in edits:
+                    part[1] = edits.pop(part[0])
+                    _put(part[2], part[1])
+            rows.append([part[:2] for part in parts])
         if edits:
             raise ValueError('文本位置已变化')
         if not rows:

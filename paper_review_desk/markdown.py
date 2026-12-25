@@ -80,7 +80,7 @@ def display(source: str, trailing: str, line: int) -> dict:
 
 
 def parse(text: str) -> list[dict]:
-    """块列表；line 为源文件中的行号（0 起），供编辑页同步滚动。"""
+    """块列表；line 与 end 为源文件中的起止行（0 起，不含 end），供编辑页同步滚动和单独修改一块。"""
     lines = text.split('\n')
     result, notes = [], {}
     index = 0
@@ -90,15 +90,15 @@ def parse(text: str) -> list[dict]:
             for number in range(1, end):
                 match = re.match(r'^(title|subtitle|author)\s*:\s*(.+)$', lines[number], re.I)
                 if match and match[2].strip().strip('"\'') not in ('', '|', '>'):
-                    result.append(dict(kind=match[1].lower(), text=match[2].strip().strip('"\''), line=number))
+                    result.append(dict(kind=match[1].lower(), text=match[2].strip().strip('"\''), line=number, end=number + 1, front=True))
             index = end + 1
     comment = False
     paragraph: list[str] = []
-    start = 0
+    start = last = 0
 
     def flush():
         if paragraph:
-            block = dict(kind='text', text=join(paragraph), line=start)
+            block = dict(kind='text', text=join(paragraph), line=start, end=last)
             if block['text']:
                 result.append(block)
             paragraph.clear()
@@ -128,7 +128,7 @@ def parse(text: str) -> list[dict]:
             while index < len(lines) and not lines[index].strip().startswith(fence[1]):
                 content.append(lines[index])
                 index += 1
-            result.append(dict(kind='code', text='\n'.join(content), line=begin))
+            result.append(dict(kind='code', text='\n'.join(content), line=begin, end=min(index + 1, len(lines))))
             index += 1
             continue
         opening = next((pair for pair in (('$$', '$$'), (r'\[', r'\]')) if bare.startswith(pair[0])), None)
@@ -144,18 +144,18 @@ def parse(text: str) -> list[dict]:
                 source, _, trailing = content.partition(close)
                 if environment and environment[1].startswith('align'):
                     source = r'\begin{aligned}' + source + r'\end{aligned}'
-                result.append(display(source, trailing, begin))
+                result.append(dict(display(source, trailing, begin), end=index + 1))
                 index += 1
                 continue
             index = begin
         heading = re.match(r'^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$', line)
         if heading:
             flush()
-            result.append(dict(kind='heading', level=len(heading[1]), text=re.sub(r'\s*\{[#.][^}]*\}$', '', heading[2]), line=index))
+            result.append(dict(kind='heading', level=len(heading[1]), text=re.sub(r'\s*\{[#.][^}]*\}$', '', heading[2]), line=index, end=index + 1))
             index += 1
             continue
         if len(paragraph) == 1 and re.fullmatch(r'=+|-{2,}', bare) and '|' not in paragraph[0]:
-            result.append(dict(kind='heading', level=1 if bare[0] == '=' else 2, text=paragraph.pop().strip(), line=start))
+            result.append(dict(kind='heading', level=1 if bare[0] == '=' else 2, text=paragraph.pop().strip(), line=start, end=index + 1))
             index += 1
             continue
         if RULE.match(line):
@@ -170,12 +170,12 @@ def parse(text: str) -> list[dict]:
                 rows.append(cells(lines[index]))
                 index += 1
             width = len(rows[0])
-            result.append(dict(kind='table', rows=[(row + [''] * width)[:width] for row in rows], line=begin))
+            result.append(dict(kind='table', rows=[(row + [''] * width)[:width] for row in rows], line=begin, end=index))
             continue
         note = re.match(r'^\[\^([^\]]+)\]:\s*(.*)$', bare)
         if note:
             flush()
-            notes[note[1]] = dict(text=note[2], line=index)
+            notes[note[1]] = dict(text=note[2], line=index, end=index + 1)
             index += 1
             continue
         if bare.startswith('>'):
@@ -184,7 +184,7 @@ def parse(text: str) -> list[dict]:
             while index < len(lines) and lines[index].strip().startswith('>'):
                 content.append(re.sub(r'^\s*>\s?', '', lines[index]))
                 index += 1
-            result += [dict(kind='quote', text=join(part.split('\n')), line=begin) for part in re.split(r'\n\s*\n', '\n'.join(content)) if part.strip()]
+            result += [dict(kind='quote', text=join(part.split('\n')), line=begin, end=index) for part in re.split(r'\n\s*\n', '\n'.join(content)) if part.strip()]
             continue
         item = ITEM.match(line)
         if item and not (paragraph and item[2] not in '-*+' and not item[2].startswith('1')):
@@ -194,14 +194,14 @@ def parse(text: str) -> list[dict]:
             while index < len(lines) and lines[index].strip() and not ITEM.match(lines[index]) and not re.match(r'^\s{0,3}(?:#{1,6}\s|```|>|\$\$)', lines[index]):
                 content.append(lines[index])
                 index += 1
-            result.append(dict(kind='item', depth=min(len(item[1].expandtabs(4)) // 2, 5), mark='•' if item[2] in '-*+' else item[2], text=join(content), line=begin))
+            result.append(dict(kind='item', depth=min(len(item[1].expandtabs(4)) // 2, 5), mark='•' if item[2] in '-*+' else item[2], text=join(content), line=begin, end=index))
             continue
         tag = re.fullmatch(r'<img\s[^>]*?src=["\']([^"\']+)["\'][^>]*>', bare, re.I)
         picture = IMAGE.fullmatch(bare)
         if tag or picture:
             flush()
             alt = re.search(r'alt=["\']([^"\']*)["\']', bare)
-            result.append(dict(kind='image', src=tag[1] if tag else picture[2].strip('<>'), alt=(alt[1] if alt else '') if tag else picture[1], line=index))
+            result.append(dict(kind='image', src=tag[1] if tag else picture[2].strip('<>'), alt=(alt[1] if alt else '') if tag else picture[1], line=index, end=index + 1))
             index += 1
             continue
         if paragraph and re.match(r'^\[\d{1,3}\]\s', bare):
@@ -210,6 +210,7 @@ def parse(text: str) -> list[dict]:
             start = index
         paragraph.append(line)
         index += 1
+        last = index
     flush()
 
     order = []
@@ -219,7 +220,7 @@ def parse(text: str) -> list[dict]:
                 order.append(key)
         if block.get('text') and block['kind'] != 'code':
             block['text'] = re.sub(r'\[\^([^\]]+)\]', lambda match: f'<sup>注{order.index(match[1]) + 1}</sup>' if match[1] in order else match[0], block['text'])
-    result += [dict(kind='note', text=f'注{number}　{notes[key]["text"]}', line=notes[key]['line']) for number, key in enumerate(order, 1)]
+    result += [dict(kind='note', text=f'注{number}　{notes[key]["text"]}', line=notes[key]['line'], end=notes[key]['end']) for number, key in enumerate(order, 1)]
     return arrange(result)
 
 
@@ -252,7 +253,7 @@ def arrange(items: list[dict]) -> list[dict]:
             name = re.sub(r'^[*_]+', '', after.get('text', ''))
             captioned = after.get('kind') == 'text' and re.match(r'(?:图|Fig)', name) and CAPTION.match(name)
             if not captioned and not FILENAME.fullmatch(block['alt'].strip()):
-                result.append(dict(kind='caption', text=block['alt'], line=block['line']))
+                result.append(dict(kind='caption', text=block['alt'], line=block['line'], end=block['end']))
     return result
 
 

@@ -11,6 +11,7 @@ import html
 import re
 import sys
 from datetime import datetime
+from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 
@@ -139,7 +140,7 @@ def _theme(match):
     return f'var(--{_INK[code]})' if code in _INK else match[0]
 
 
-_TABLES = '''window.deskEngine = {state, currentMs, makeTarget, newComment, saveComments, staleAnchor, scopeLabel, switchView, goToAnchor,
+_TABLES = '''window.deskEngine = {state, currentMs, makeTarget, newComment, saveComments, staleAnchor, scopeLabel, switchView, goToAnchor, loadLiveComments,
         draftOf: key => drafts.get(key)?.body};
       '''
 
@@ -273,3 +274,77 @@ def add_comments(state, version: Path, notes: list[dict]) -> int:
         if code != 200:
             raise ValueError('批注保存失败：' + str(reply.get('error', '')))
     return len(added)
+
+
+def carry(state, before: dict, pending: set[str]) -> int:
+    """作者直接修改并存为新版后，让尚未处理的批注跟到新版的同一位置。
+
+    before 为存新版之前的页面数据。所在段落没有改动、或改动后引文仍在的才移动；其余留在原来的版本上，
+    页面会列为前几版的批注。返回移动的条数。
+    """
+    _, payload, _ = state.get_snapshot()
+    old, new = before['manuscripts'][0], payload['manuscripts'][0]
+    if old['curr_rel'] == new['curr_rel']:
+        return 0
+
+    def flat(manuscript):
+        rows = []
+        for section in manuscript['sections']:
+            rows.append((section, None, '#' + section['heading']))
+            rows += [(section, part, part['plain']) for part in section['paragraphs'] if part['kind'] != 'delete']
+        return rows
+
+    left, right = flat(old), flat(new)
+    match = SequenceMatcher(None, [row[2] for row in left], [row[2] for row in right], autojunk=False)
+    where = {}
+    for kind, i, j, p, q in match.get_opcodes():
+        if kind == 'equal' or kind == 'replace' and j - i == q - p:
+            for offset in range(j - i):
+                one, other = left[i + offset], right[p + offset]
+                if (one[1] is None) == (other[1] is None):
+                    where[one[0]['id'], None if one[1] is None else one[1]['target_idx']] = other
+
+    def follow(point, kind):
+        index = point.get('para_index') if kind not in ('section', 'heading', 'title') else None
+        first = kind == 'gap' and index == 0
+        found = where.get((point.get('section_id'), None if first or index is None else index - (kind == 'gap')))
+        if not found:
+            return None
+        section, part, text = found
+        moved = dict(point, section_id=section['id'], section_key=section['key'], section_heading=section['heading'][:256])
+        if index is not None:
+            moved['para_index'] = 0 if first else part['target_idx'] + (kind == 'gap')
+        start, end = point.get('char_start') or 0, point.get('char_end') or 0
+        if end > start:
+            quote = str(point.get('quote') or '')
+            places = [item.start() for item in re.finditer(re.escape(quote), text)] if quote else []
+            if not places:
+                return None
+            moved['char_start'] = min(places, key=lambda place: abs(place - start))
+            moved['char_end'] = moved['char_start'] + end - start
+        return moved
+
+    code, current = state.read_comments()
+    if code != 200:
+        return 0
+    now, changed, comments = datetime.now().astimezone().isoformat(timespec='milliseconds'), 0, []
+    for comment in current['comments']:
+        kind, moved = comment.get('target_type'), None
+        if comment['comment_id'] in pending and comment.get('file') == old['curr_rel'] and comment.get('content_hash') == old['content_hash']:
+            if kind == 'document':
+                moved = dict(comment)
+            elif kind in ('linked', 'range') and comment.get('points'):
+                points = [follow(point, 'paragraph') for point in comment['points']]
+                moved = dict(comment, points=points) if all(points) else None
+            elif kind not in ('figure', 'revision'):
+                moved = follow(comment, kind)
+        if moved:
+            comments.append(dict(moved, file=new['curr_rel'], content_hash=new['content_hash'], updated_at=now))
+            changed += 1
+        else:
+            comments.append(comment)
+    if changed:
+        meta = {key: str(payload.get(key, '')) for key in ('project_id', 'project_name', 'version_tag')}
+        code, _ = state.write_comments(comments, current['revision'], meta)
+        return changed if code == 200 else 0
+    return 0
