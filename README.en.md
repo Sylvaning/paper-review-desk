@@ -2,7 +2,7 @@
 
 [中文](README.md)
 
-**You act as the supervisor, AI does the revising, and nobody copies text back and forth.** [Introduction and demo (Chinese)](https://sylvaning.github.io/paper-review-desk/) · [Demo video (Chinese captions)](https://sylvaning.github.io/paper-review-desk/#video)
+**You act as the supervisor, AI does the revising, and nobody copies text back and forth.** [Introduction and demo (Chinese)](https://sylvaning.github.io/paper-review-desk/) · [Demo video (in Chinese)](https://sylvaning.github.io/paper-review-desk/#video)
 
 Revising in a chat window makes you the go-between: paste a passage, explain where it belongs, copy the answer back, fix the format, and
 repeat. Here you comment on the manuscript itself. The AI edits it in place and saves a new version, and you check every change. You can also link the project that holds your
