@@ -2,8 +2,8 @@
 
 [中文](README.md)
 
-Comment on a manuscript, let an AI tool revise it accordingly, then check every change. Works with Word and Markdown and runs on
-your own machine. The interface is currently in Chinese only.
+Comment on a manuscript, let an AI tool revise it accordingly, then check every change. You can also link the project that holds your
+code and results and have the AI draft sections from it. Works with Word and Markdown and runs on your own machine. The interface is currently in Chinese only.
 
 ![Tracked changes and per-comment results after an AI revision](docs/result.png)
 
@@ -64,6 +64,10 @@ files there before revising, and cites the files it relied on. Access is read-on
 sent to the AI service you chose, so exclude confidential folders and list names that must be masked. Hidden and key files are
 never provided. Text and Word files are supported; Excel, PDF and images are not.
 
+To draft a paper from a project, create one from a template, comment on each section with what it should contain, link the project and
+start the revision. The AI writes from what it finds and lists what is missing. It does not search the literature or insert figures.
+Drafting needs a Markdown paper, because the AI cannot add paragraphs to Word files.
+
 To use another tool, set `PAPER_REVIEW_DESK_AI` to a command that reads the prompt from standard input and writes JSON to standard
 output. Alternatively, copy the prompt, or open the paper's folder in any AI tool that can edit files and ask it to follow
 `待处理批注.md`.
@@ -75,6 +79,12 @@ connection belongs to: yours, including connections forwarded through SSH or VS 
 must enter the token stored in the library's `token` file. Accounts are not distinguished on Windows and macOS, so use
 `serve --token` if you share the computer. It is a single-user tool without accounts or HTTPS,
 so do not expose it to the internet. For a remote server, use `ssh -L 18765:127.0.0.1:18765 host`.
+
+## Known limitations
+
+- Formulas, images and cross-references in Word papers must be edited in Word.
+- Pages show the content structure, not Word's pagination or exact layout.
+- The launchers for Windows and macOS have not been tested on real machines yet. Please open an issue if one fails.
 
 ## Tests
 
