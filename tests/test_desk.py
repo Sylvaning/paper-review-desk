@@ -652,6 +652,14 @@ sys.stdout.buffer.write(('说明\\n```json\\n' + json.dumps(dict(edits=edits, re
         self.assertIn('（改后）', revise.WordText(main.versions()[-1].read_bytes()).text)
         self.assertNotIn('（改后）', revise.WordText(main.versions()[0].read_bytes()).text)
 
+    def test_command_line_tools_cannot_reach_the_disk(self):
+        codex = ' '.join(revise._invocation(dict(id='codex', command=['codex']), self.folder, True))
+        for name in ('features.shell_tool=false', 'features.unified_exec=false', 'mcp_servers={}', '--sandbox read-only'):
+            self.assertIn(name, codex)
+        claude = revise._invocation(dict(id='claude', command=['claude']), self.folder, True)
+        self.assertEqual(claude[claude.index('--tools') + 1], '')
+        self.assertIn('--strict-mcp-config', claude)
+
     def test_nothing_is_saved_when_it_fails(self):
         paper, notes = self.example()
         main = self.library.paper(paper).main
@@ -723,7 +731,7 @@ class ServiceTest(ReviseTest):
         self.form = dict(action='save', name='假服务', url=f'http://127.0.0.1:{self.ai.server_port}/v1/chat/completions', key='sk-right-0001', model='big')
 
     # 父类的测试不重复运行
-    test_opens_on_the_paper = test_markdown = test_word = test_nothing_is_saved_when_it_fails = None
+    test_command_line_tools_cannot_reach_the_disk = test_opens_on_the_paper = test_markdown = test_word = test_nothing_is_saved_when_it_fails = None
 
     def add(self):
         return self.call('/api/services', self.form)['services'][0]['id']

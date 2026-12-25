@@ -26,6 +26,7 @@ from .services import Failed
 
 LIMIT = 20 * 60  # 单次最长秒数
 ROUNDS = 10  # 最多查看项目几轮
+CODEX_OFF = ('shell_tool', 'unified_exec', 'view_image', 'apps', 'plugins', 'browser_use', 'browser_use_external', 'in_app_browser', 'computer_use', 'image_generation')
 CUSTOM = 'PAPER_REVIEW_DESK_AI'  # 自定义命令：从标准输入读提示词，向标准输出写 JSON
 
 _EDIT = dict(comment_id='对应的批注编号', document='所在文件的编号', old='原文，逐字照抄，在该文件中只出现一次', new='改后的文字')
@@ -115,7 +116,9 @@ def _invocation(tool: dict, folder: Path, project: bool) -> list[str]:
                 '--disable-slash-commands', '--no-session-persistence', '--system-prompt', '你是严谨的学术论文编辑，只按要求返回结构化结果。']
     if tool['id'] == 'codex':
         (folder / 'schema.json').write_text(form, encoding='utf-8')
-        return [*tool['command'], 'exec', '--skip-git-repo-check', '--sandbox', 'read-only', '--ephemeral', '--color', 'never',
+        # 只读沙箱仍能读取整个磁盘，因此关掉它自带的命令执行、浏览器和外部工具，只留下本程序提供的内容
+        closed = [part for name in CODEX_OFF for part in ('-c', f'features.{name}=false')]
+        return [*tool['command'], 'exec', *closed, '-c', 'mcp_servers={}', '--skip-git-repo-check', '--sandbox', 'read-only', '--ephemeral', '--color', 'never',
                 '--output-schema', str(folder / 'schema.json'), '-o', str(folder / 'answer.json'), '-C', str(folder), '-']
     return tool['command']
 
